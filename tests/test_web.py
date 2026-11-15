@@ -511,8 +511,8 @@ def _settings_form(**extra):
 def test_tower_sorting_routes_by_level_and_side(web):
     """Tower: every level is centered before the first card; a matched card tips
     its level's flapper, is released, the level above tips the same way to push
-    it through, the card servo closes, then both re-center; failures go to the
-    last bin."""
+    it through, the card servo closes, then both return to the center for the
+    side they tipped; failures go to the last bin."""
     module, client, root = web
     _set_design(root, "tower", 2)
     calls = []
@@ -541,7 +541,7 @@ def test_tower_sorting_routes_by_level_and_side(web):
     assert servo_calls[0] == ["flapper_1,flapper_2", "center"]
     first_card = servo_calls[1:6]
     assert first_card == [["flapper_2", "left"], ["card_servo", "open"], ["flapper_1", "left"],
-                          ["card_servo", "close"], ["flapper_2,flapper_1", "center"]]
+                          ["card_servo", "close"], ["flapper_2,flapper_1", "center_left"]]
     assert servo_calls[6:] == [["card_servo", "open"], ["card_servo", "close"]]  # catch-all: no flapper moves
     assert module.bin_counts[3] == 1 and module.bin_counts[5] == 1 and module.bin_counts[10] == 0
 
@@ -621,7 +621,8 @@ def test_test_deposit_runs_the_sorting_cycle(web):
 
     with mock.patch.object(module.subprocess, "run", side_effect=fake_run), \
          mock.patch.object(module.time, "sleep"):
-        assert client.post("/api/servo_test/tower/deposit", json={"bin": 6, "feed": True}).get_json()["success"]
+        r = client.post("/api/servo_test/tower/deposit", json={"bin": 6, "feed": True}).get_json()
+    assert r["success"] and r["returned"] == {"flapper_3": "center_right", "flapper_2": "center_right"}
     assert calls == [
         ["servo_controller.py", "flapper_1,flapper_2,flapper_3", "center"],
         ["Feed-Card.py"],
@@ -629,7 +630,7 @@ def test_test_deposit_runs_the_sorting_cycle(web):
         ["servo_controller.py", "card_servo", "open"],
         ["servo_controller.py", "flapper_2", "right"],
         ["servo_controller.py", "card_servo", "close"],
-        ["servo_controller.py", "flapper_3,flapper_2", "center"],
+        ["servo_controller.py", "flapper_3,flapper_2", "center_right"],
     ]
 
     # Ramp bin: the card servo closes before the flapper does.
@@ -817,3 +818,28 @@ def test_bin_setup_shows_the_machine_schematic(web):
     assert html.count('class="mflap"') == 3 and 'data-bin="7">' in html and 'data-bin="8"' not in html
     # Bins with criteria are solid, the rest dashed ("empty"); the fixture's bin 1 takes Instants.
     assert 'class="mbin" data-bin="1"' in html and 'class="mbin empty" data-bin="3"' in html
+
+
+def test_tower_has_directional_centers(web):
+    """Servo slop: each tower level has a center for returning from the left
+    and one from the right (both start at the plain center), and calibrating
+    one swings to its side first."""
+    module, client, root = web
+    config_path = root / "storage" / "config.json"
+    config = json.loads(config_path.read_text())
+    config["flappers"]["flapper_1"]["center_degrees"] = 93
+    config_path.write_text(json.dumps(config))
+    html = client.get("/servo_test/tower").get_data(as_text=True)
+    panel = html[html.index('data-servo="flapper_1"'):html.index('data-servo="flapper_2"')]
+    order = re.findall(r'class="pos-row" data-position="(\w+)"', panel)
+    assert order == ["left", "center_left", "center", "center_right", "right"]
+    assert panel.count('data-saved="93"') == 3  # center + both directional centers
+    assert 'data-name="Center after Left"' in panel
+
+    ok = subprocess.CompletedProcess([], 0, stdout="", stderr="")
+    with mock.patch.object(module.subprocess, "run", return_value=ok) as run:
+        r = client.post("/api/servo_test/move", json={"design": "tower", "servo": "flapper_1", "position": "center_right", "degrees": 96})
+        assert r.get_json()["success"]
+    assert [c.args[0][2:] for c in run.call_args_list] == [["flapper_1", "right"], ["flapper_1", "center_right"]]
+    saved = json.loads(config_path.read_text())["flappers"]["flapper_1"]
+    assert saved["center_right_degrees"] == 96 and saved["center_degrees"] == 93

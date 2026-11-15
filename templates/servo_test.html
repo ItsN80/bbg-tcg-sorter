@@ -16,6 +16,8 @@
             --right-colour: #e67e22;
             --open-colour: #e67e22;
             --close-colour: #2ecc71;
+            --center_left-colour: #16a085;   /* center reached from the left (blue) side */
+            --center_right-colour: #7cb342;  /* center reached from the right (orange) side */
             --error-colour: var(--danger);
         }
         * {
@@ -312,7 +314,7 @@
         <div class="deposit-head">
             <h2>Test Deposit</h2>
             <span class="hint">Runs the sorting cycle into one bin: every flapper to {{ rest_position }}, feed, then the same
-                {% if page_design == 'tower' %}tip, release, push from the level above and re-center{% else %}open, release and close{% endif %} sequence sorting uses.</span>
+                {% if page_design == 'tower' %}tip, release, push from the level above, close the card servo and return to that side's center{% else %}open, release, close the card servo and close the flapper{% endif %} sequence sorting uses.</span>
             <label><input type="checkbox" id="feedFirst" checked> Feed a card first</label>
         </div>
         <div class="bin-buttons">
@@ -347,8 +349,8 @@
                 </svg>
                 <div>
                     {% for p in panel.positions %}
-                    <div class="pos-row" data-position="{{ p.id }}" style="--swatch: var(--{{ p.id }}-colour)">
-                        <button type="button" class="move">{{ p.id|title }}<small>{{ p.sub }}</small></button>
+                    <div class="pos-row" data-position="{{ p.id }}" data-name="{{ p.name }}" style="--swatch: var(--{{ p.id }}-colour)">
+                        <button type="button" class="move">{{ p.label }}<small>{{ p.sub }}</small></button>
                         <button type="button" class="nudge" data-step="-5">−5</button>
                         <button type="button" class="nudge" data-step="-1">−1</button>
                         <label class="degrees">
@@ -375,9 +377,11 @@
             const grid = document.querySelector(".flappers");
             const DESIGN = grid.dataset.design;
             const REST = grid.dataset.rest;     // where flappers sit between cards
-            function label(position) {
-                return position.charAt(0).toUpperCase() + position.slice(1);
+            function label(position) {  // e.g. "Center after Left"
+                const row = document.querySelector('.pos-row[data-position="' + position + '"]');
+                return row ? row.dataset.name : position;
             }
+            const panelShowAt = {};  // servo -> show that flapper at a saved position
 
             function log(message, isError) {
                 const li = document.createElement("li");
@@ -455,10 +459,14 @@
                     binButtons.forEach(b => b.disabled = true);
                     cardStatus.textContent = what + "…";
                     try {
-                        await post("/api/servo_test/" + DESIGN + "/deposit", { bin: Number(bin), feed: feed });
+                        const result = await post("/api/servo_test/" + DESIGN + "/deposit", { bin: Number(bin), feed: feed });
                         cardStatus.textContent = "Deposited into bin " + bin + ".";
                         log(what + " done.");
-                        restAll();  // the cycle ends with every flapper back at rest
+                        restAll();  // every flapper started the cycle at rest...
+                        // ...except the ones that moved, now at their side's return position
+                        Object.entries(result.returned || {}).forEach(([servo, position]) => {
+                            if (panelShowAt[servo]) panelShowAt[servo](position);
+                        });
                         cardServoClosed();  // ...and the card servo closed
                     } catch (e) {
                         cardStatus.textContent = what + " failed: " + e.message;
@@ -567,10 +575,12 @@
                 });
 
                 function showAt(position) {
+                    if (!row(position)) return;
                     active = position;
                     setBadge(label(position) + " · " + input(position).dataset.saved + "°", "ok", position);
                     drawDial();
                 }
+                panelShowAt[servo] = showAt;
                 if (servo === "card_servo") {
                     // Release Card and Test Deposit end with the card servo closed;
                     // Close All / Center All only move the flappers.

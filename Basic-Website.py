@@ -1638,10 +1638,21 @@ def sensors_page():
 # ---------------------------------------------------------------------------
 CALIBRATION_POSITIONS = {
     sorter_design.RAMP: ("open", "close"),
-    sorter_design.TOWER: ("left", "center", "right"),
+    sorter_design.TOWER: ("left", "center_left", "center", "center_right", "right"),
 }
 CALIBRATION_REST = {sorter_design.RAMP: "close", sorter_design.TOWER: "center"}  # where flappers sit between cards
 CALIBRATION_DEFAULT_DEGREES = {"open": 90, "close": 90, "left": 60, "center": 90, "right": 120}
+# Button text and the name used in the page's status / activity log.
+POSITION_NAMES = {"center_left": "Center after Left", "center_right": "Center after Right"}
+
+def saved_degrees(section, position):
+    """A position's saved degrees; the directional centers start out at the
+    plain center (as servo_controller.py does) until they're calibrated."""
+    if f"{position}_degrees" in section:
+        return section[f"{position}_degrees"]
+    if position.startswith("center_"):
+        return section.get("center_degrees", CALIBRATION_DEFAULT_DEGREES["center"])
+    return CALIBRATION_DEFAULT_DEGREES[position]
 servo_test_lock = threading.Lock()  # one servo move at a time (each re-initialises the PCA9685)
 feed_test_lock = threading.Lock()   # one test feed at a time
 
@@ -1663,7 +1674,7 @@ def calibration_panels(design_name, config):
         "title": "Card Servo",
         "hint": f"channel {card_servo.get('channel', 9)} · releases the card",
         "positions": [
-            {"id": p, "sub": sub, "degrees": card_servo.get(f"{p}_degrees", CALIBRATION_DEFAULT_DEGREES[p])}
+            {"id": p, "label": p.title(), "name": p.title(), "sub": sub, "degrees": saved_degrees(card_servo, p)}
             for p, sub in (("open", "release"), ("close", "hold card"))
         ],
     }]
@@ -1671,7 +1682,8 @@ def calibration_panels(design_name, config):
         channel = flappers.get(key, {}).get("channel", sorter_design.default_flapper_channel(n))
         if design_name == sorter_design.TOWER:
             title, hint = f"Level {n}", f"flapper {n} · channel {channel}"
-            subs = {"left": f"Bin {2 * n - 1}", "center": "pass down", "right": f"Bin {2 * n}"}
+            subs = {"left": f"Bin {2 * n - 1}", "center_left": "after Left", "center": "start · all",
+                    "center_right": "after Right", "right": f"Bin {2 * n}"}
         else:
             title, hint = f"Flapper {n}", f"channel {channel}"
             subs = {"open": f"Bin {n}", "close": "pass on"}
@@ -1680,8 +1692,8 @@ def calibration_panels(design_name, config):
             "title": title,
             "hint": hint,
             "positions": [
-                {"id": p, "sub": subs[p],
-                 "degrees": flappers.get(key, {}).get(f"{p}_degrees", CALIBRATION_DEFAULT_DEGREES[p])}
+                {"id": p, "label": p.split("_")[0].title(), "name": POSITION_NAMES.get(p, p.title()),
+                 "sub": subs[p], "degrees": saved_degrees(flappers.get(key, {}), p)}
                 for p in CALIBRATION_POSITIONS[design_name]
             ],
         })
@@ -1767,6 +1779,9 @@ def api_servo_test_move():
             config.setdefault("flappers", {}).setdefault(servo_key, {})[f"{position}_degrees"] = degrees
         if not write_config(config):
             return jsonify({"success": False, "error": "Failed to save configuration."}), 500
+        if position in ("center_left", "center_right"):
+            # Come back from that side, as after a card drops, so the slop matches.
+            run_servo(servo_key, position.split("_")[1])
         run_servo(servo_key, position)
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
         return servo_test_failure(e)
@@ -1867,7 +1882,10 @@ def api_servo_test_deposit(design_name):
         return servo_test_failure(e)
     finally:
         servo_test_lock.release()
-    return jsonify({"success": True, "bin": bin_num})
+    # Where the flappers that moved ended up (the rest stayed at rest).
+    route = sorter_design.route(design, bin_num)
+    returned = {k: route.return_action for k in (route.flapper, route.push_flapper) if k} if route else {}
+    return jsonify({"success": True, "bin": bin_num, "returned": returned})
 
 
 if __name__ == "__main__":

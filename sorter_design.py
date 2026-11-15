@@ -6,8 +6,12 @@ tower : 1-15 levels, flapper 1 at the top. A level's flapper tips left or
         right to drop the card into that level's two bins, and is centered
         otherwise. Below level 1 the card doesn't fall all the way on its own,
         so once it's released the level above tips the same way to push it
-        through. With every flapper centered the card falls out the bottom
-        into the last bin (2 x levels + 1).
+        through. Servo slop means center sits at a slightly different angle
+        depending on which side a flapper comes back from, so a tipped flapper
+        returns to its side's own center (center_left / center_right); plain
+        center is used when there's no side to go by (starting up). With every
+        flapper centered the card falls out the bottom into the last bin
+        (2 x levels + 1).
 
 Either way the last bin is the catch-all: failed reads and cards no bin
 matches go there.
@@ -72,7 +76,8 @@ def route(design, bin_num):
     if design["design"] == TOWER:
         level = (bin_num + 1) // 2
         push = f"flapper_{level - 1}" if level > 1 else None
-        return Route(f"flapper_{level}", "left" if bin_num % 2 else "right", "center", push)
+        side = "left" if bin_num % 2 else "right"
+        return Route(f"flapper_{level}", side, f"center_{side}", push)
     return Route(f"flapper_{bin_num}", "open", "close", None)
 
 

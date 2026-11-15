@@ -27,13 +27,14 @@ def test_ramp_routes():
 
 
 def test_tower_routes_two_bins_per_level_plus_catch_all():
-    """Below level 1, the level above pushes the card through the same way."""
+    """Below level 1, the level above pushes the card through the same way;
+    tipped flappers return to their side's own center."""
     assert sd.bin_count(TOWER3) == 7 and sd.catch_all_bin(TOWER3) == 7
-    assert sd.route(TOWER3, 1) == ("flapper_1", "left", "center", None)
-    assert sd.route(TOWER3, 2) == ("flapper_1", "right", "center", None)
-    assert sd.route(TOWER3, 4) == ("flapper_2", "right", "center", "flapper_1")
-    assert sd.route(TOWER3, 5) == ("flapper_3", "left", "center", "flapper_2")
-    assert sd.route(TOWER3, 6) == ("flapper_3", "right", "center", "flapper_2")
+    assert sd.route(TOWER3, 1) == ("flapper_1", "left", "center_left", None)
+    assert sd.route(TOWER3, 2) == ("flapper_1", "right", "center_right", None)
+    assert sd.route(TOWER3, 4) == ("flapper_2", "right", "center_right", "flapper_1")
+    assert sd.route(TOWER3, 5) == ("flapper_3", "left", "center_left", "flapper_2")
+    assert sd.route(TOWER3, 6) == ("flapper_3", "right", "center_right", "flapper_2")
     assert sd.route(TOWER3, 7) is None
     assert sd.bin_label(TOWER3, 4) == "Level 2 Right" and sd.bin_label(TOWER3, 7) == "Catch-all"
     assert sd.tower_flappers(TOWER3) == ["flapper_1", "flapper_2", "flapper_3"]
@@ -42,6 +43,6 @@ def test_tower_routes_two_bins_per_level_plus_catch_all():
 def test_largest_tower_fits_every_bin_and_channel():
     tower = sd.normalize({"design": "tower", "tower_levels": sd.MAX_TOWER_LEVELS})
     assert sd.bin_count(tower) == sd.MAX_BIN_COUNT == 31
-    assert sd.route(tower, 30) == ("flapper_15", "right", "center", "flapper_14")
+    assert sd.route(tower, 30) == ("flapper_15", "right", "center_right", "flapper_14")
     channels = [sd.default_flapper_channel(n) for n in range(1, 16)]
     assert channels == [0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 13, 14, 15]  # 9 is the card servo

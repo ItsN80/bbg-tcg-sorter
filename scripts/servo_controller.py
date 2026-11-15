@@ -4,12 +4,14 @@ servo_controller.py <servo_key>[,<servo_key>...] <action>
 
 servo_key : flapper_1 .. flapper_15  or  card_servo. Several comma-separated
             keys move together (e.g. centering every tower flapper at once).
-action    : open | close | left | center | right
+action    : open | close | left | center | center_left | center_right | right
 
 Reads <action>_degrees (open_degrees, close_degrees, ...) from config.json
 (flappers.<key> or card_servo). open/close are the ramp positions;
-left/center/right are the tower positions. Both are set on the Calibrate
-Ramp / Tower Flappers pages (Settings -> Sorter Design).
+left/center/right are the tower positions; center_left / center_right are
+the centers a tower flapper returns to from that side (servo slop), and fall
+back to center_degrees until set. All are set on the Calibrate Ramp / Tower
+Flappers pages (Settings -> Sorter Design).
 PCA9685 channel is taken from config channel field if present, otherwise falls back
 to the hardcoded defaults below.
 """
@@ -30,7 +32,7 @@ except ImportError as e:
 PCA9685_FREQUENCY = 50   # Hz — standard servo frequency (20ms period)
 PCA9685_ADDRESS   = 0x40 # default I2C address
 
-ACTIONS = ("open", "close", "left", "center", "right")
+ACTIONS = ("open", "close", "left", "center", "center_left", "center_right", "right")
 
 # Default PCA9685 channel assignments. Override by adding "channel" to the
 # matching section in config.json. Tower flappers 10-15 use the spare channels.
@@ -93,9 +95,10 @@ def main():
             section = config.get("card_servo", {})
         else:
             section = config.get("flappers", {}).get(servo_key, {})
+        fallback = section.get("center_degrees", 90) if action.startswith("center_") else 90
         moves.append((servo_key,
                       section.get("channel", DEFAULT_CHANNELS[servo_key]),
-                      section.get(f"{action}_degrees", 90)))
+                      section.get(f"{action}_degrees", fallback)))
 
     i2c = busio.I2C(board.SCL, board.SDA)
     pca = PCA9685(i2c, address=PCA9685_ADDRESS)

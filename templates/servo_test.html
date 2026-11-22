@@ -93,8 +93,96 @@
             font-weight: 700;
             color: var(--ink);
         }
-        .deposit {
+        /* Test Deposit and Sort Test side by side */
+        .test-row {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(520px, 1fr));
+            gap: 12px;
             margin-bottom: 12px;
+        }
+        .sort-test-controls {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            flex-wrap: wrap;
+            margin-top: 8px;
+        }
+        .sort-test-controls label {
+            display: flex;
+            align-items: center;
+            gap: 6px;
+            font-size: 0.95rem;
+        }
+        .sort-test-controls input {
+            width: 70px;
+            padding: 6px;
+            border: 1px solid var(--input-border);
+            border-radius: 4px;
+            background: var(--input-bg);
+            color: var(--text);
+            font: inherit;
+        }
+        .sort-test-status {
+            display: flex;
+            gap: 10px;
+            align-items: baseline;
+            margin-top: 8px;
+            font-weight: 700;
+            color: var(--ink);
+        }
+        .sort-test-status.complete { color: var(--ok-ink); }
+        .sort-test-status.failed { color: var(--danger); }
+        .sort-test-status.stopped { color: var(--warn-ink); }
+        .sort-progress {
+            height: 8px;
+            margin-top: 6px;
+            border-radius: 4px;
+            background: var(--tile-bg);
+            overflow: hidden;
+        }
+        .sort-progress-bar {
+            height: 100%;
+            width: 0;
+            background: var(--accent);
+            transition: width 0.4s;
+        }
+        .sort-bins {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 6px;
+            margin-top: 8px;
+        }
+        .sort-bin {
+            min-width: 64px;
+            padding: 4px 8px;
+            border-radius: 6px;
+            border: 1.5px solid transparent;
+            background: var(--tile-bg);
+            text-align: center;
+            font-size: 0.78rem;
+            color: var(--muted);
+            line-height: 1.25;
+        }
+        .sort-bin b {
+            display: block;
+            font-size: 0.95rem;
+            color: var(--ink);
+        }
+        .sort-bin.current {
+            border-color: var(--accent);
+            background: var(--accent-soft);
+        }
+        .sort-bin.full {
+            background: var(--ok-soft-bg);
+            border-color: var(--ok-soft-border);
+        }
+        /* While a sort test runs, nothing else on the page may move a servo */
+        body.sort-testing .card-actions button,
+        body.sort-testing .deposit button,
+        body.sort-testing .flapper button,
+        body.sort-testing .flapper input {
+            opacity: 0.45;
+            pointer-events: none;
         }
         .deposit-head {
             display: flex;
@@ -310,6 +398,7 @@
         <span id="cardStatus"></span>
     </div>
 
+    <div class="test-row">
     <div class="panel deposit">
         <div class="deposit-head">
             <h2>Test Deposit</h2>
@@ -323,6 +412,36 @@
                     style="--swatch: {{ 'var(--quiet-btn)' if b.kind == 'catch-all' else 'var(--%s-colour)' % b.kind }}">Bin {{ b.num }}{% if b.label %}<small>{{ b.label }}</small>{% endif %}</button>
             {% endfor %}
         </div>
+    </div>
+
+    <div class="panel sort-test" id="sortTest" data-design="{{ page_design }}">
+        <div class="deposit-head">
+            <h2>Sort Test</h2>
+            <span class="hint">Feeds cards and drops each into a random bin until every bin, catch-all included, has this
+                many: the feed and sorting mechanism without card recognition. Stop finishes the card in progress.</span>
+        </div>
+        <div class="sort-test-controls">
+            <label>Cards per bin
+                <input type="number" id="perBin" min="1" max="100" step="1" value="5">
+            </label>
+            <span class="hint" id="sortTestTotal"></span>
+            <button type="button" id="sortTestStart">Start Test</button>
+            <button type="button" id="sortTestStop" class="secondary" disabled>Stop</button>
+        </div>
+        <div class="sort-test-status">
+            <span id="sortTestText">Not run yet.</span>
+            <span class="hint" id="sortTestTime"></span>
+        </div>
+        <div class="sort-progress"><div class="sort-progress-bar" id="sortTestBar"></div></div>
+        <div class="sort-bins">
+            {% for b in deposit_bins %}
+            <div class="sort-bin" data-bin="{{ b.num }}" title="Bin {{ b.num }}{% if b.label %} · {{ b.label }}{% endif %}">
+                <span>Bin {{ b.num }}</span>
+                <b><span class="sort-count">0</span>/<span class="sort-target">5</span></b>
+            </div>
+            {% endfor %}
+        </div>
+    </div>
     </div>
 
     {% if design.design != page_design %}
@@ -476,6 +595,122 @@
                     }
                 });
             });
+
+            // --- Sort test -----------------------------------------------
+            // Runs on the sorter; the page polls its progress, so a reload or a
+            // second browser picks up a run already under way.
+            (function () {
+                const box = document.getElementById("sortTest");
+                const perBin = document.getElementById("perBin");
+                const startBtn = document.getElementById("sortTestStart");
+                const stopBtn = document.getElementById("sortTestStop");
+                const text = document.getElementById("sortTestText");
+                const timeEl = document.getElementById("sortTestTime");
+                const statusRow = text.parentElement;
+                const binCount = box.querySelectorAll(".sort-bin").length;
+                let wasRunning = false;
+                let pollTimer = null;
+
+                function mmss(seconds) {
+                    const s = Math.max(0, Math.round(seconds));
+                    return Math.floor(s / 60) + ":" + String(s % 60).padStart(2, "0");
+                }
+                function showTotal() {
+                    const n = parseInt(perBin.value, 10) || 0;
+                    document.getElementById("sortTestTotal").textContent =
+                        n > 0 ? "= " + n * binCount + " cards over " + binCount + " bins" : "";
+                }
+                perBin.addEventListener("input", showTotal);
+                showTotal();
+
+                function render(s) {
+                    const running = !!s.running;
+                    const here = s.design === box.dataset.design;  // a run of this page's design
+                    document.body.classList.toggle("sort-testing", running);
+                    startBtn.disabled = running;
+                    perBin.disabled = running;
+                    stopBtn.disabled = !running || s.stop_requested;
+                    statusRow.className = "sort-test-status" + (!running && s.outcome ? " " + s.outcome : "");
+
+                    const done = (s.cards || 0) + "/" + (s.total || 0) + " cards";
+                    if (running) {
+                        text.textContent = (s.stop_requested ? "Stopping after this card · " : (s.step || "Running") + " · ") + done;
+                    } else if (s.outcome === "complete") {
+                        text.textContent = "Complete: " + done + ", every bin filled.";
+                    } else if (s.outcome === "stopped") {
+                        text.textContent = "Stopped after " + done + ".";
+                    } else if (s.outcome === "failed") {
+                        text.textContent = "Failed after " + done + ": " + s.error;
+                    }
+                    if (s.elapsed !== undefined) {
+                        let t = mmss(s.elapsed) + " elapsed";
+                        if (running && s.cards > 0) {
+                            t += " · about " + mmss(s.elapsed / s.cards * (s.total - s.cards)) + " left";
+                        }
+                        timeEl.textContent = t;
+                    }
+                    document.getElementById("sortTestBar").style.width =
+                        (s.total ? 100 * s.cards / s.total : 0) + "%";
+
+                    if (here && s.counts) {
+                        box.querySelectorAll(".sort-bin").forEach(function (tile) {
+                            const n = s.counts[tile.dataset.bin] || 0;
+                            tile.querySelector(".sort-count").textContent = n;
+                            tile.querySelector(".sort-target").textContent = s.per_bin;
+                            tile.classList.toggle("full", n >= s.per_bin);
+                            tile.classList.toggle("current", running && String(s.current_bin) === tile.dataset.bin);
+                        });
+                    } else if (running) {
+                        text.textContent = "A " + s.design + " sort test is running: " + done;
+                    }
+
+                    if (wasRunning && !running) {
+                        log("Sort test: " + text.textContent + (s.output ? "\n" + s.output.trim() : ""), s.outcome === "failed");
+                        if (here) {
+                            restAll();  // it started by moving every flapper to rest
+                            cardServoClosed();
+                        }
+                    }
+                    wasRunning = running;
+                }
+
+                async function poll() {
+                    clearTimeout(pollTimer);
+                    try {
+                        const r = await fetch("/api/servo_test/sort_test");
+                        const s = await r.json();
+                        render(s);
+                        if (s.running) pollTimer = setTimeout(poll, 1000);
+                    } catch (e) {
+                        pollTimer = setTimeout(poll, 3000);  // the app restarting; keep trying
+                    }
+                }
+
+                startBtn.addEventListener("click", async function () {
+                    const n = parseInt(perBin.value, 10);
+                    if (!confirm("Run " + n * binCount + " cards through the sorter (" + n + " per bin)? " +
+                                 "Load at least that many cards first.")) return;
+                    try {
+                        const result = await post("/api/servo_test/" + DESIGN + "/sort_test", { per_bin: n });
+                        log("Sort test started: " + n + " per bin, " + n * binCount + " cards.");
+                        render(result.status);
+                        poll();
+                    } catch (e) {
+                        log("Sort test failed to start: " + e.message, true);
+                        text.textContent = "Couldn't start: " + e.message;
+                    }
+                });
+                stopBtn.addEventListener("click", async function () {
+                    try {
+                        render((await post("/api/servo_test/sort_test/stop")).status);
+                        log("Sort test stopping after the card in progress.");
+                    } catch (e) {
+                        log("Couldn't stop the sort test: " + e.message, true);
+                    }
+                });
+
+                poll();  // show a run already in progress (or the last one)
+            })();
 
             // --- Flappers ------------------------------------------------
             document.querySelectorAll(".flapper").forEach(function (panel) {

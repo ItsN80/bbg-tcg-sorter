@@ -843,3 +843,101 @@ def test_tower_has_directional_centers(web):
     assert [c.args[0][2:] for c in run.call_args_list] == [["flapper_1", "right"], ["flapper_1", "center_right"]]
     saved = json.loads(config_path.read_text())["flappers"]["flapper_1"]
     assert saved["center_right_degrees"] == 96 and saved["center_degrees"] == 93
+
+
+# --- Sort test (calibration page) ---
+class _RunNow:
+    """threading.Thread stand-in that runs the target straight away."""
+    def __init__(self, target, args=(), daemon=None):
+        self.target, self.args = target, args
+
+    def start(self):
+        self.target(*self.args)
+
+
+def test_sort_test_fills_every_bin(web):
+    module, client, root = web
+    _set_design(root, "tower", 2)  # 5 bins: 4 level bins + catch-all
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd[1].rsplit("/", 1)[-1:] + cmd[2:])
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    assert 'id="sortTest"' in client.get("/servo_test/tower").get_data(as_text=True)
+    with mock.patch.object(module.subprocess, "run", side_effect=fake_run), \
+         mock.patch.object(module.time, "sleep"), \
+         mock.patch.object(module.threading, "Thread", _RunNow):
+        r = client.post("/api/servo_test/tower/sort_test", json={"per_bin": 3})
+    assert r.get_json()["success"]
+    status = client.get("/api/servo_test/sort_test").get_json()
+    assert status["outcome"] == "complete" and not status["running"]
+    assert status["cards"] == status["total"] == 15
+    assert status["counts"] == {str(b): 3 for b in range(1, 6)}
+    assert calls[0] == ["servo_controller.py", "flapper_1,flapper_2", "center"]  # rest first
+    assert sum(c == ["Feed-Card.py"] for c in calls) == 15
+    assert sum(c == ["servo_controller.py", "card_servo", "open"] for c in calls) == 15
+    assert module.servo_test_lock.acquire(blocking=False)  # released when the run ended
+    module.servo_test_lock.release()
+    # The Live Sorting counters aren't touched.
+    assert all(n == 0 for n in module.bin_counts.values())
+
+
+def test_sort_test_stops_on_feed_failure_and_validates(web):
+    module, client, root = web
+    assert client.post("/api/servo_test/tower/sort_test", json={"per_bin": 0}).status_code == 400
+    assert client.post("/api/servo_test/tower/sort_test", json={"per_bin": 101}).status_code == 400
+    assert client.post("/api/servo_test/sort_test/stop").status_code == 409  # nothing running
+
+    feeds = {"n": 0}
+    def fake_run(cmd, **kwargs):
+        if cmd[1].endswith("Feed-Card.py"):
+            feeds["n"] += 1
+            if feeds["n"] == 3:  # the stack runs out on the third card
+                return subprocess.CompletedProcess(cmd, 1, stdout="Timeout: Sensor 1 did not go BLOCKED in time\n1\n", stderr="")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    with mock.patch.object(module.subprocess, "run", side_effect=fake_run), \
+         mock.patch.object(module.time, "sleep"), \
+         mock.patch.object(module.threading, "Thread", _RunNow):
+        client.post("/api/servo_test/ramp/sort_test", json={"per_bin": 2})
+    status = client.get("/api/servo_test/sort_test").get_json()
+    assert status["outcome"] == "failed" and status["cards"] == 2
+    assert "Feed failed" in status["error"] and "Sensor 1" in status["output"]
+
+
+def test_sort_test_blocks_everything_else_while_it_runs(web):
+    module, client, root = web
+    module.sort_test.update(running=True, stop_requested=False)
+    try:
+        with mock.patch.object(module.subprocess, "run") as run:
+            for url, body in (("/api/servo_test/feed", None), ("/api/servo_test/release", None),
+                              ("/api/servo_test/tower/rest", None), ("/api/servo_test/tower/deposit", {"bin": 1}),
+                              ("/api/servo_test/move", {"design": "tower", "servo": "flapper_1", "position": "left", "degrees": 60}),
+                              ("/api/servo_test/tower/sort_test", {"per_bin": 1})):
+                assert client.post(url, json=body or {}).status_code == 409, url
+            with mock.patch.object(module.threading, "Thread") as thread:
+                client.post("/", data={"start_sorting": "1"})
+            assert not thread.called and not module.sorting_active
+        assert not run.called
+        assert "A sort test is running" in client.get("/").get_data(as_text=True)
+        assert client.post("/api/servo_test/sort_test/stop").get_json()["status"]["stop_requested"]
+    finally:
+        module.sort_test.update(running=False)
+
+
+def test_sort_test_stop_finishes_the_card_in_progress(web):
+    module, client, root = web
+
+    def fake_run(cmd, **kwargs):
+        if cmd[1].endswith("Feed-Card.py"):
+            module.sort_test["stop_requested"] = True  # Stop pressed while this card feeds
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    with mock.patch.object(module.subprocess, "run", side_effect=fake_run) as run, \
+         mock.patch.object(module.time, "sleep"), \
+         mock.patch.object(module.threading, "Thread", _RunNow):
+        client.post("/api/servo_test/ramp/sort_test", json={"per_bin": 5})
+    status = client.get("/api/servo_test/sort_test").get_json()
+    assert status["outcome"] == "stopped" and status["cards"] == 1  # the fed card was still deposited
+    assert [c.args[0][2:] for c in run.call_args_list][-1][1] in ("close", "center_left", "center_right")

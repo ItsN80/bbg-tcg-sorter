@@ -13,6 +13,7 @@ import shutil  # for copying files
 import requests  # for downloading images
 import base64  # for encoding test-recognition images
 import io  # for in-memory game pack exports
+import random  # for the calibration page's sort test
 import pigpio
 import urllib.parse
 import smtplib
@@ -805,7 +806,7 @@ def index():
             # The page shows the same message as a banner, so no error is passed on.
             with lock:
                 refusal = games.unsupported_provider_message(active_game, read_config())
-                should_start = not sorting_active and not refusal
+                should_start = not sorting_active and not refusal and not sort_test_running()
                 if should_start:
                     sorting_active = True
             if should_start:
@@ -895,7 +896,9 @@ def index():
         game=_game,
         games_list=_games,
         bin_summaries={i: games.summarize_criteria(_game, _box_criteria.get(i, {})) for i in _box_criteria},
-        provider_warning=games.unsupported_provider_message(_game, _live_config),
+        provider_warning=games.unsupported_provider_message(_game, _live_config)
+            or ("A sort test is running on the calibration page; sorting can't start until it ends."
+                if sort_test_running() else None),
         form_field_name=games.form_field_name,
         moves=_moves,
         monthly_moves=_monthly,
@@ -1716,6 +1719,8 @@ def servo_test_refusal():
     with lock:
         if sorting_active:
             return jsonify({"success": False, "error": "Stop sorting before calibrating flappers."}), 409
+    if sort_test_running():
+        return jsonify({"success": False, "error": "A sort test is running; stop it first."}), 409
     return None
 
 def servo_test_failure(e):
@@ -1826,21 +1831,28 @@ def api_servo_test_release():
         servo_test_lock.release()
     return jsonify({"success": True})
 
-def test_feed():
-    """Feeds one card up to the release point (Feed-Card.py). Returns an error
-    response, or None once the card is staged."""
+def run_feed():
+    """Feeds one card up to the release point (Feed-Card.py).
+    Returns (error, output): error is None once the card is staged."""
     if not feed_test_lock.acquire(blocking=False):
-        return jsonify({"success": False, "error": "A card is already being fed."}), 409
+        return "A card is already being fed.", ""
     try:
         result = subprocess.run(["python3", os.path.join(BASE_DIR, "scripts", "Feed-Card.py")],
                                 capture_output=True, text=True, timeout=90)
     except subprocess.TimeoutExpired as e:
-        return servo_test_failure(e)
+        return f"Feed timed out after {e.timeout:g}s.", ""
     finally:
         feed_test_lock.release()
     if result.returncode != 0:
-        return jsonify({"success": False, "error": "Feed failed.",
-                        "output": (result.stdout or "")[-1500:]}), 500
+        return "Feed failed.", (result.stdout or "")[-1500:]
+    return None, ""
+
+def test_feed():
+    """run_feed() for the calibration page: an error response, or None once
+    the card is staged."""
+    error, output = run_feed()
+    if error:
+        return jsonify({"success": False, "error": error, "output": output}), 500
     return None
 
 @app.route("/api/servo_test/feed", methods=["POST"])
@@ -1886,6 +1898,108 @@ def api_servo_test_deposit(design_name):
     route = sorter_design.route(design, bin_num)
     returned = {k: route.return_action for k in (route.flapper, route.push_flapper) if k} if route else {}
     return jsonify({"success": True, "bin": bin_num, "returned": returned})
+
+# Sort test: feed cards and deposit each into a random bin until every bin
+# (catch-all included) has the chosen number, to check the feed and sorting
+# mechanism without card recognition. Runs in a thread; the page polls it.
+SORT_TEST_MAX_PER_BIN = 100
+sort_test = {"running": False}   # the current / last run, as /api/servo_test/sort_test reports it
+sort_test_lock = threading.Lock()  # protects sort_test
+
+def sort_test_running():
+    with sort_test_lock:
+        return sort_test["running"]
+
+def sort_test_status():
+    with sort_test_lock:
+        status = dict(sort_test)
+    if status.get("started"):
+        status["elapsed"] = round((status.get("finished") or time.time()) - status["started"])
+    return status
+
+def run_sort_test(design_name, design, per_bin):
+    """The sort test's thread. The caller holds servo_test_lock for it; it's
+    released here when the run ends. Stop is checked before each feed, so a
+    card already fed is always deposited."""
+    bins = range(1, sorter_design.bin_count(design) + 1)
+    counts = {b: 0 for b in bins}
+
+    def update(**fields):
+        with sort_test_lock:
+            sort_test.update(fields)
+
+    outcome, error, output = "complete", None, ""
+    try:
+        run_servo(",".join(calibration_flappers(design_name, design)), CALIBRATION_REST[design_name])
+        while True:
+            remaining = [b for b in bins if counts[b] < per_bin]
+            if not remaining:
+                break
+            with sort_test_lock:
+                if sort_test["stop_requested"]:
+                    outcome = "stopped"
+                    break
+            target = random.choice(remaining)
+            update(step="Feeding a card", current_bin=target)
+            error, output = run_feed()
+            if error:
+                outcome, error = "failed", f"{error} Out of cards, or a jam?"
+                break
+            where = sorter_design.bin_label(design, target)
+            update(step=f"Depositing into bin {target}" + (f" · {where}" if where else ""))
+            deliver_card(design, target)
+            counts[target] += 1
+            update(counts=dict(counts), cards=sum(counts.values()), current_bin=None)
+            time.sleep(0.5)
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
+        outcome, error = "failed", f"A servo move failed: {e}"
+    except Exception as e:  # never leave the run marked as running
+        outcome, error = "failed", f"Unexpected error: {e}"
+    finally:
+        servo_test_lock.release()
+        update(running=False, outcome=outcome, error=error, output=output,
+               step="", current_bin=None, finished=time.time())
+        print(f"Sort test {outcome}: {sum(counts.values())} cards" + (f" ({error})" if error else ""))
+
+@app.route("/api/servo_test/<design_name>/sort_test", methods=["POST"])
+def api_sort_test_start(design_name):
+    if design_name not in CALIBRATION_POSITIONS:
+        return jsonify({"success": False, "error": "Unknown sorter design."}), 404
+    payload = request.get_json(silent=True) or {}
+    try:
+        per_bin = int(payload.get("per_bin"))
+    except (TypeError, ValueError):
+        per_bin = 0
+    if not 1 <= per_bin <= SORT_TEST_MAX_PER_BIN:
+        return jsonify({"success": False, "error": f"Cards per bin must be 1 to {SORT_TEST_MAX_PER_BIN}."}), 400
+    refusal = servo_test_refusal()  # also refuses while a sort test runs
+    if refusal:
+        return refusal
+    if not servo_test_lock.acquire(timeout=15):
+        return jsonify({"success": False, "error": "Servos are busy, try again."}), 409
+    design = dict(read_design(), design=design_name)
+    bins = sorter_design.bin_count(design)
+    with sort_test_lock:
+        sort_test.clear()
+        sort_test.update(running=True, stop_requested=False, design=design_name, per_bin=per_bin,
+                         bins=bins, total=per_bin * bins, counts={b: 0 for b in range(1, bins + 1)},
+                         cards=0, current_bin=None, step="Moving every flapper to rest",
+                         outcome=None, error=None, output="", started=time.time(), finished=None)
+    threading.Thread(target=run_sort_test, args=(design_name, design, per_bin), daemon=True).start()
+    return jsonify({"success": True, "status": sort_test_status()})
+
+@app.route("/api/servo_test/sort_test", methods=["GET"])
+def api_sort_test_status():
+    return jsonify(sort_test_status())
+
+@app.route("/api/servo_test/sort_test/stop", methods=["POST"])
+def api_sort_test_stop():
+    """Ends the run after the card in progress has been deposited."""
+    with sort_test_lock:
+        if not sort_test["running"]:
+            return jsonify({"success": False, "error": "No sort test is running."}), 409
+        sort_test["stop_requested"] = True
+    return jsonify({"success": True, "status": sort_test_status()})
 
 
 if __name__ == "__main__":

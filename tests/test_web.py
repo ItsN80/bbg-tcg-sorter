@@ -972,8 +972,23 @@ def test_card_servo_cycles_again_when_sensor2_stays_blocked(web):
     assert _servo_calls(run)[1:] == [
         ["flapper_3", "right"],
         ["card_servo", "open"], ["flapper_2", "right"], ["card_servo", "close"],
-        ["card_servo", "open"], ["card_servo", "close"],  # second try, flappers still tipped
+        # Second try: the level above re-centers so the card can't land on it,
+        # then the whole release runs again with level 3 still tipped.
+        ["flapper_2", "center_right"],
+        ["card_servo", "open"], ["flapper_2", "right"], ["card_servo", "close"],
         ["flapper_3,flapper_2", "center_right"],
+    ]
+
+    # Level 1 has nothing above it: the retry is just the card servo again.
+    _sensor2(module, [1] * 100 + [0])
+    with mock.patch.object(module.subprocess, "run", return_value=ok) as run, \
+         mock.patch.object(module.time, "sleep"):
+        assert client.post("/api/servo_test/tower/deposit", json={"bin": 1}).get_json()["success"]
+    assert _servo_calls(run)[1:] == [
+        ["flapper_1", "left"],
+        ["card_servo", "open"], ["card_servo", "close"],
+        ["card_servo", "open"], ["card_servo", "close"],
+        ["flapper_1", "center_left"],
     ]
 
 

@@ -24,7 +24,8 @@ LIVE_BIN_INFO = "/home/admin/bbg-tcg-sorter/storage/bin-info.json"
 def _fake_hardware_modules():
     pigpio = types.ModuleType("pigpio")
     pigpio.INPUT, pigpio.PUD_UP = 0, 2
-    pigpio.pi = lambda: mock.MagicMock(connected=True, read=mock.MagicMock(return_value=1))
+    # Sensors read clear (0) unless a test says otherwise.
+    pigpio.pi = lambda: mock.MagicMock(connected=True, read=mock.MagicMock(return_value=0))
     led = types.ModuleType("led_controller")
     state = {"enabled": False, "gpio": 18, "count": 0, "color": {"r": 0, "g": 140, "b": 255}}
     led.LEDController = lambda *a, **k: mock.MagicMock(get_state=mock.MagicMock(return_value=state))
@@ -273,10 +274,10 @@ def test_do_serverless_refuses_custom_pack(web):
     assert r.status_code == 400 and "Custom Game" in r.get_json()["error"]
     # Built-in hosted games are fine; a custom pack with direct Ollama is fine.
     client.post("/set_game", data={"game_id": "fab"})
-    assert 'class="notice-banner"' not in client.get("/").get_data(as_text=True)
+    assert 'class="notice-banner" role="alert">' not in client.get("/").get_data(as_text=True)  # no visible banner
     _set_provider(root, "ollama")
     client.post("/set_game", data={"game_id": "custom"})
-    assert 'class="notice-banner"' not in client.get("/").get_data(as_text=True)
+    assert 'class="notice-banner" role="alert">' not in client.get("/").get_data(as_text=True)
 
 
 def test_test_recognition_sends_game_to_do(web):
@@ -941,3 +942,110 @@ def test_sort_test_stop_finishes_the_card_in_progress(web):
     status = client.get("/api/servo_test/sort_test").get_json()
     assert status["outcome"] == "stopped" and status["cards"] == 1  # the fed card was still deposited
     assert [c.args[0][2:] for c in run.call_args_list][-1][1] in ("close", "center_left", "center_right")
+
+
+# --- Sensor 2 checks: the card must leave the card servo ---
+def _sensor2(module, readings):
+    """Sensor 2 reads each of readings in turn (1 = blocked), then the last
+    one for good; sensor 1 reads clear."""
+    seq = list(readings)
+    def read(pin):
+        if pin != module.sensor2_pin:
+            return 0
+        return seq.pop(0) if len(seq) > 1 else seq[0]
+    module.pi.read.side_effect = read
+
+
+def _servo_calls(run):
+    return [c.args[0][2:] for c in run.call_args_list if c.args[0][1].endswith("servo_controller.py")]
+
+
+def test_card_servo_cycles_again_when_sensor2_stays_blocked(web):
+    module, client, root = web
+    _set_design(root, "tower", 3)
+    _sensor2(module, [1] * 100 + [0])  # still there after the first release, gone after the second
+    ok = subprocess.CompletedProcess([], 0, stdout="", stderr="")
+    with mock.patch.object(module.subprocess, "run", return_value=ok) as run, \
+         mock.patch.object(module.time, "sleep"):
+        r = client.post("/api/servo_test/tower/deposit", json={"bin": 6})
+    assert r.get_json()["success"]
+    assert _servo_calls(run)[1:] == [
+        ["flapper_3", "right"],
+        ["card_servo", "open"], ["flapper_2", "right"], ["card_servo", "close"],
+        ["card_servo", "open"], ["card_servo", "close"],  # second try, flappers still tipped
+        ["flapper_3,flapper_2", "center_right"],
+    ]
+
+
+def test_stuck_card_fails_the_deposit_and_the_sort_test(web):
+    module, client, root = web
+    _set_design(root, "tower", 2)
+    _sensor2(module, [1])  # never clears
+    ok = subprocess.CompletedProcess([], 0, stdout="", stderr="")
+    with mock.patch.object(module.subprocess, "run", return_value=ok) as run, \
+         mock.patch.object(module.time, "sleep"):
+        r = client.post("/api/servo_test/tower/deposit", json={"bin": 3})
+    assert r.status_code == 500 and "bin 3 didn't leave the card servo" in r.get_json()["error"]
+    calls = _servo_calls(run)
+    assert calls.count(["card_servo", "open"]) == 2
+    assert calls[-1] == ["flapper_2,flapper_1", "center_left"]  # flappers still go back
+    assert module.servo_test_lock.acquire(blocking=False)
+    module.servo_test_lock.release()
+
+    # Sort test: the first card sticks, so it fails without counting it.
+    with mock.patch.object(module.subprocess, "run", return_value=ok), \
+         mock.patch.object(module.time, "sleep"), \
+         mock.patch.object(module.threading, "Thread", _RunNow):
+        client.post("/api/servo_test/tower/sort_test", json={"per_bin": 2})
+    status = client.get("/api/servo_test/sort_test").get_json()
+    assert status["outcome"] == "failed" and status["cards"] == 0
+    assert "didn't leave the card servo" in status["error"]
+
+
+def test_feed_refused_while_a_card_waits_at_sensor2(web):
+    module, client, root = web
+    waiting = subprocess.CompletedProcess([], 3, stdout="Sensor 2 is already BLOCKED\n3\n", stderr="")
+    with mock.patch.object(module.subprocess, "run", return_value=waiting):
+        r = client.post("/api/servo_test/feed")
+        assert r.status_code == 500 and "still at the card servo" in r.get_json()["error"]
+        with mock.patch.object(module.threading, "Thread", _RunNow), mock.patch.object(module.time, "sleep"):
+            client.post("/api/servo_test/ramp/sort_test", json={"per_bin": 1})
+    status = client.get("/api/servo_test/sort_test").get_json()
+    assert status["outcome"] == "failed" and "Out of cards" not in status["error"]
+
+
+def test_sorting_stops_with_a_reason_when_the_card_sticks(web):
+    module, client, root = web
+    card = {"name": "Lightning Bolt", "type": "Instant", "colors": ["R"], "color_identity": ["R"], "cmc": 1.0,
+            "set_symbol": "lea", "collector_number": "161", "game": "mtg"}
+
+    def fake_run(cmd, **kwargs):
+        if cmd[1].endswith("Read-Card.py"):
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(card) + "\n", stderr="")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    _sensor2(module, [1])
+    module.sorting_active = True
+    with mock.patch.object(module.subprocess, "run", side_effect=fake_run), \
+         mock.patch.object(module.time, "sleep"):
+        module.sorting_loop()
+    assert not module.sorting_active and module.move_count == 0  # the stuck card isn't counted
+    assert "didn't leave the card servo" in module.sorting_stop_reason
+    assert "didn't leave the card servo" in client.get("/get_move_count").get_json()["stop_reason"]
+    assert 'id="stopReason">Sorting stopped' in client.get("/").get_data(as_text=True)
+
+    # A card already at sensor 2: no feed retry, a different reason.
+    waiting = subprocess.CompletedProcess([], 3, stdout="", stderr="")
+    module.sorting_active = True
+    with mock.patch.object(module.subprocess, "run", return_value=waiting) as run, \
+         mock.patch.object(module.time, "sleep"):
+        module.sorting_loop()
+    assert sum(c.args[0][1].endswith("Feed-Card.py") for c in run.call_args_list) == 1
+    assert "still at the card servo" in module.sorting_stop_reason
+
+    # Start Sorting clears it.
+    with mock.patch.object(module.threading, "Thread"):
+        client.post("/", data={"start_sorting": "1"})
+    assert module.sorting_stop_reason is None
+    module.sorting_active = False
+    assert 'id="stopReason" hidden' in client.get("/").get_data(as_text=True)

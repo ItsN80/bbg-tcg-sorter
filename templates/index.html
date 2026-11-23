@@ -725,6 +725,8 @@
         {% if provider_warning %}
         <div class="notice-banner" role="alert">{{ provider_warning }}</div>
         {% endif %}
+        {# Why sorting stopped on its own (a jam, a stuck card...); kept live by updateCounts(). #}
+        <div class="notice-banner" role="alert" id="stopReason"{% if not stop_reason %} hidden{% endif %}>{{ stop_reason or '' }}</div>
 
         <form method="POST" class="panels">
             <div class="panel active" id="panel-live">
@@ -911,6 +913,9 @@
                 .then(response => response.json())
                 .then(data => {
                     setSortingState(data.sorting_state);
+                    const stopReason = document.getElementById("stopReason");
+                    stopReason.textContent = data.stop_reason || "";
+                    stopReason.hidden = !data.stop_reason;
                     document.getElementById("moveCountDisplay").innerText = data.moves;
                     document.getElementById("monthlyCountDisplay").innerText = data.monthly_moves;
                     document.getElementById("failedReadsDisplay").innerText = data.failed_reads;

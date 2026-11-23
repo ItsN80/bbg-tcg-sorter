@@ -35,6 +35,11 @@ FEED_CYCLE_MAX_ATTEMPTS = 3  # overridden below from config
 
 STABLE_TIME_MS = 40
 
+# Before feeding, Sensor 2 must be clear; this long a look for a card that's
+# still there. Exit code when one is (Basic-Website.py's FEED_CARD_WAITING).
+SENSOR2_PRECHECK_SEC = 0.2
+CARD_WAITING_EXIT_CODE = 3
+
 MOTOR1_FWD_DELAY = 0.001
 MOTOR2_FWD_DELAY = 0.001
 MOTOR3_FWD_DELAY = 0.001
@@ -405,6 +410,15 @@ try:
             if attempt < FEED_CYCLE_MAX_ATTEMPTS:
                 print(f"Feed cycle failed on attempt {attempt}. Retrying...")
         return False
+
+    # A card still blocking Sensor 2 (one the card servo didn't release) would
+    # make Phase 3 pass at once and stack the next card behind it, so refuse.
+    if wait_for_level_stable(sensor2_pin, SENSOR_BLOCKED_LEVEL, SENSOR2_PRECHECK_SEC, stable_ms=STABLE_TIME_MS):
+        print("Sensor 2 is already BLOCKED: a card is still at the card servo. Not feeding another.")
+        log_event("sensor2_blocked_before_feed")
+        pi.stop()
+        print(CARD_WAITING_EXIT_CODE)
+        sys.exit(CARD_WAITING_EXIT_CODE)
 
     success = run_feed_attempt_block()
 

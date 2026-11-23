@@ -79,6 +79,7 @@ card_identified_collector_number = ""
 do_credits = None  # Cached remaining_credits from DO Serverless backend
 bin_counts = {i: 0 for i in range(1, sorter_design.MAX_BIN_COUNT + 1)}  # In-memory only; resets on restart.
 last_bin = None  # Bin the most recent card went to (highlighted on Live Sorting)
+sorting_stop_reason = None  # Why sorting stopped on its own (Live Sorting banner); cleared on Start
 
 # Initialize pigpio globally
 pi = pigpio.pi()
@@ -504,30 +505,61 @@ def send_shutdown_summary_email(config):
 
 SERVO_CTRL = ["python3", os.path.join(BASE_DIR, "scripts", "servo_controller.py")]
 CARD_RELEASE_HOLD_SEC = 2  # how long the card servo stays open for a card to drop
+CARD_RELEASE_ATTEMPTS = 2  # card servo cycles before a card still at sensor 2 counts as stuck
+SENSOR2_CLEAR_WAIT_SEC = 1.0  # how long sensor 2 gets to clear after each cycle
+FEED_CARD_WAITING = 3  # Feed-Card.py's exit code when sensor 2 already sees a card
+
+class CardStuckError(Exception):
+    """The card didn't leave the card servo: sensor 2 still saw it after
+    every release."""
+
+def sensor2_blocked():
+    return read_sensor_status()["sensor2"]["triggered"] == 1
+
+def wait_for_sensor2_clear(timeout=SENSOR2_CLEAR_WAIT_SEC, poll=0.01, stable_reads=4):
+    """True once sensor 2 reads clear several times in a row (about 40 ms,
+    as Feed-Card.py debounces), False if it's still blocked at the timeout."""
+    clear_reads = 0
+    for _ in range(int(timeout / poll)):
+        clear_reads = 0 if sensor2_blocked() else clear_reads + 1
+        if clear_reads >= stable_reads:
+            return True
+        time.sleep(poll)
+    return False
 
 def deliver_card(design, selected_box):
     """Sends the card waiting at the card servo into selected_box: moves that
     bin's flapper (none for the catch-all), opens the card servo, waits, tips
-    the level above the same way to push a tower card through, closes the
-    card servo, then puts the flappers back (ramp: close, tower: re-center)."""
+    the level above the same way to push a tower card through, and closes the
+    card servo. If sensor 2 still sees the card, the card servo cycles once
+    more with the flappers still set. Then the flappers go back (ramp: close,
+    tower: re-center), and CardStuckError is raised if the card never left."""
     route = sorter_design.route(design, selected_box)
     if route:
         subprocess.run(SERVO_CTRL + [route.flapper, route.action], check=True, timeout=10)
-    subprocess.run(SERVO_CTRL + ["card_servo", "open"], check=True, timeout=10)
-    time.sleep(CARD_RELEASE_HOLD_SEC)
-    moved = []
-    if route:
-        moved.append(route.flapper)
-        if route.push_flapper:
+    moved = [route.flapper] if route else []
+    released = False
+    for attempt in range(1, CARD_RELEASE_ATTEMPTS + 1):
+        subprocess.run(SERVO_CTRL + ["card_servo", "open"], check=True, timeout=10)
+        time.sleep(CARD_RELEASE_HOLD_SEC)
+        if attempt == 1 and route and route.push_flapper:
             subprocess.run(SERVO_CTRL + [route.push_flapper, route.action], check=True, timeout=10)
             moved.append(route.push_flapper)
-    subprocess.run(SERVO_CTRL + ["card_servo", "close"], check=True, timeout=10)
+        subprocess.run(SERVO_CTRL + ["card_servo", "close"], check=True, timeout=10)
+        if wait_for_sensor2_clear():
+            released = True
+            break
+        print(f"Sensor 2 still blocked after card release {attempt}/{CARD_RELEASE_ATTEMPTS} (bin {selected_box}).")
     if moved:
         subprocess.run(SERVO_CTRL + [",".join(moved), route.return_action], check=True, timeout=10)
+    if not released:
+        raise CardStuckError(f"The card for bin {selected_box} didn't leave the card servo: sensor 2 was "
+                             f"still blocked after {CARD_RELEASE_ATTEMPTS} releases.")
 
 def sorting_loop():
     global move_count, monthly_move_count, sorting_active, sorting_thread, csv_enabled, card_identified_url, failed_read_count, do_credits
     global card_identified_name, card_identified_set, card_identified_collector_number, bin_counts, last_bin
+    global sorting_stop_reason
     # The LEDs light the card for the camera, so they stay at the configured
     # colour the whole time (no status colours, which would tint the scans).
     _live_config = read_config()
@@ -557,14 +589,21 @@ def sorting_loop():
         try:
             # Feed a new card.
             feed_result = subprocess.run(["python3", os.path.join(BASE_DIR, "scripts", "Feed-Card.py")], capture_output=True, text=True, timeout=90)
-            if feed_result.returncode != 0:
+            if feed_result.returncode not in (0, FEED_CARD_WAITING):
                 print("Initial feed failed, retrying after 2 seconds...")
                 time.sleep(2)
                 feed_result = subprocess.run(["python3", os.path.join(BASE_DIR, "scripts", "Feed-Card.py")], capture_output=True, text=True, timeout=90)
-                if feed_result.returncode != 0:
-                    print("Feed failed again (return code: {}), stopping sorting.".format(feed_result.returncode))
-                    sorting_active = False
-                    break
+            if feed_result.returncode == FEED_CARD_WAITING:
+                print("Sensor 2 already sees a card, stopping sorting.")
+                sorting_stop_reason = ("Sorting stopped: a card is still at the card servo (sensor 2 is blocked). "
+                                       "Clear it, then start again.")
+                sorting_active = False
+                break
+            if feed_result.returncode != 0:
+                print("Feed failed again (return code: {}), stopping sorting.".format(feed_result.returncode))
+                sorting_stop_reason = "Sorting stopped: the card feed failed twice. Out of cards, or a jam?"
+                sorting_active = False
+                break
 
             if not sorting_active:
                 # Stop was requested while this card was being physically fed. It's
@@ -704,8 +743,15 @@ def sorting_loop():
             # Update the scanned image.
             update_images(card)
         
+        except CardStuckError as e:
+            # Not counted: the card is still in the machine, not in a bin.
+            print(f"{e} Stopping sorting.")
+            sorting_stop_reason = f"Sorting stopped: {e} Clear it, then start again."
+            sorting_active = False
+            break
         except subprocess.TimeoutExpired as e:
             print(f"Subprocess timed out, stopping sorting: {e}")
+            sorting_stop_reason = f"Sorting stopped: {e}"
             sorting_active = False
             break
         except subprocess.CalledProcessError as e:
@@ -793,6 +839,7 @@ def index():
     global move_count, monthly_move_count, sorting_active, failed_read_count
     global sorting_thread, box_criteria, csv_enabled, card_identified_url
     global card_identified_name, card_identified_set, card_identified_collector_number, bin_counts, last_bin
+    global sorting_stop_reason
 
     cards = {}
 
@@ -809,6 +856,7 @@ def index():
                 should_start = not sorting_active and not refusal and not sort_test_running()
                 if should_start:
                     sorting_active = True
+                    sorting_stop_reason = None
             if should_start:
                 live_config = read_config()
                 led_controller.apply_config(live_config.get("led"))
@@ -899,6 +947,7 @@ def index():
         provider_warning=games.unsupported_provider_message(_game, _live_config)
             or ("A sort test is running on the calibration page; sorting can't start until it ends."
                 if sort_test_running() else None),
+        stop_reason=sorting_stop_reason if _sorting_state == "idle" else None,
         form_field_name=games.form_field_name,
         moves=_moves,
         monthly_moves=_monthly,
@@ -940,6 +989,7 @@ def get_move_count_route():
         _scanned_version = os.stat(SCANNED_IMAGE_DEST).st_mtime_ns
     except OSError:
         _scanned_version = 0
+    _state = sorting_state()
     return jsonify({
         "moves": _moves,
         "monthly_moves": _monthly,
@@ -953,7 +1003,8 @@ def get_move_count_route():
         "card_identified_collector_number": _card_collector,
         "bin_counts": _bin_counts,
         "last_bin": _last_bin,
-        "sorting_state": sorting_state(),
+        "sorting_state": _state,
+        "stop_reason": sorting_stop_reason if _state == "idle" else None,
     })
 
 @app.route("/update_bin_criteria", methods=["POST"])
@@ -1843,6 +1894,9 @@ def run_feed():
         return f"Feed timed out after {e.timeout:g}s.", ""
     finally:
         feed_test_lock.release()
+    if result.returncode == FEED_CARD_WAITING:
+        return ("A card is still at the card servo (sensor 2 is blocked). Release or clear it first.",
+                (result.stdout or "")[-1500:])
     if result.returncode != 0:
         return "Feed failed.", (result.stdout or "")[-1500:]
     return None, ""
@@ -1890,6 +1944,8 @@ def api_servo_test_deposit(design_name):
             if error:
                 return error
         deliver_card(design, bin_num)
+    except CardStuckError as e:
+        return jsonify({"success": False, "error": str(e)}), 500
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
         return servo_test_failure(e)
     finally:
@@ -1943,7 +1999,9 @@ def run_sort_test(design_name, design, per_bin):
             update(step="Feeding a card", current_bin=target)
             error, output = run_feed()
             if error:
-                outcome, error = "failed", f"{error} Out of cards, or a jam?"
+                outcome = "failed"
+                if error == "Feed failed.":
+                    error += " Out of cards, or a jam?"
                 break
             where = sorter_design.bin_label(design, target)
             update(step=f"Depositing into bin {target}" + (f" · {where}" if where else ""))
@@ -1951,6 +2009,8 @@ def run_sort_test(design_name, design, per_bin):
             counts[target] += 1
             update(counts=dict(counts), cards=sum(counts.values()), current_bin=None)
             time.sleep(0.5)
+    except CardStuckError as e:  # not counted: the card didn't reach the bin
+        outcome, error = "failed", str(e)
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
         outcome, error = "failed", f"A servo move failed: {e}"
     except Exception as e:  # never leave the run marked as running

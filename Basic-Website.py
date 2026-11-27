@@ -529,31 +529,28 @@ def wait_for_sensor2_clear(timeout=SENSOR2_CLEAR_WAIT_SEC, poll=0.01, stable_rea
 
 def deliver_card(design, selected_box):
     """Sends the card waiting at the card servo into selected_box: moves that
-    bin's flapper (none for the catch-all), opens the card servo, waits, tips
-    the level above the same way to push a tower card through, and closes the
-    card servo. If sensor 2 still sees the card, the release runs again: the
-    level above re-centers first (tipped, it would catch the card a level
-    early), then open, wait, push, close, with the bin's own flapper still
-    tipped. Then the flappers go back (ramp: close, tower: re-center), and
-    CardStuckError is raised if the card never left."""
+    bin's flapper (none for the catch-all), opens the card servo, waits, and
+    closes it again. If sensor 2 still sees the card, the card servo cycles
+    once more. Once the card has left, a tower tips the level above the same
+    way to push the card through. Then the flappers go back (ramp: close,
+    tower: re-center), and CardStuckError is raised if the card never left
+    (the level above never moved)."""
     route = sorter_design.route(design, selected_box)
     if route:
         subprocess.run(SERVO_CTRL + [route.flapper, route.action], check=True, timeout=10)
-    push = route.push_flapper if route else None
-    moved = [f for f in (route.flapper, push) if f] if route else []
+    moved = [route.flapper] if route else []
     released = False
     for attempt in range(1, CARD_RELEASE_ATTEMPTS + 1):
-        if attempt > 1 and push:
-            subprocess.run(SERVO_CTRL + [push, route.return_action], check=True, timeout=10)
         subprocess.run(SERVO_CTRL + ["card_servo", "open"], check=True, timeout=10)
         time.sleep(CARD_RELEASE_HOLD_SEC)
-        if push:
-            subprocess.run(SERVO_CTRL + [push, route.action], check=True, timeout=10)
         subprocess.run(SERVO_CTRL + ["card_servo", "close"], check=True, timeout=10)
         if wait_for_sensor2_clear():
             released = True
             break
         print(f"Sensor 2 still blocked after card release {attempt}/{CARD_RELEASE_ATTEMPTS} (bin {selected_box}).")
+    if released and route and route.push_flapper:
+        subprocess.run(SERVO_CTRL + [route.push_flapper, route.action], check=True, timeout=10)
+        moved.append(route.push_flapper)
     if moved:
         subprocess.run(SERVO_CTRL + [",".join(moved), route.return_action], check=True, timeout=10)
     if not released:

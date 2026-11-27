@@ -541,8 +541,8 @@ def test_tower_sorting_routes_by_level_and_side(web):
     servo_calls = [c for c in calls if c]
     assert servo_calls[0] == ["flapper_1,flapper_2", "center"]
     first_card = servo_calls[1:6]
-    assert first_card == [["flapper_2", "left"], ["card_servo", "open"], ["flapper_1", "left"],
-                          ["card_servo", "close"], ["flapper_2,flapper_1", "center_left"]]
+    assert first_card == [["flapper_2", "left"], ["card_servo", "open"], ["card_servo", "close"],
+                          ["flapper_1", "left"], ["flapper_2,flapper_1", "center_left"]]
     assert servo_calls[6:] == [["card_servo", "open"], ["card_servo", "close"]]  # catch-all: no flapper moves
     assert module.bin_counts[3] == 1 and module.bin_counts[5] == 1 and module.bin_counts[10] == 0
 
@@ -629,8 +629,8 @@ def test_test_deposit_runs_the_sorting_cycle(web):
         ["Feed-Card.py"],
         ["servo_controller.py", "flapper_3", "right"],
         ["servo_controller.py", "card_servo", "open"],
-        ["servo_controller.py", "flapper_2", "right"],
         ["servo_controller.py", "card_servo", "close"],
+        ["servo_controller.py", "flapper_2", "right"],  # push only once the card servo is closed
         ["servo_controller.py", "flapper_3,flapper_2", "center_right"],
     ]
 
@@ -971,11 +971,9 @@ def test_card_servo_cycles_again_when_sensor2_stays_blocked(web):
     assert r.get_json()["success"]
     assert _servo_calls(run)[1:] == [
         ["flapper_3", "right"],
-        ["card_servo", "open"], ["flapper_2", "right"], ["card_servo", "close"],
-        # Second try: the level above re-centers so the card can't land on it,
-        # then the whole release runs again with level 3 still tipped.
-        ["flapper_2", "center_right"],
-        ["card_servo", "open"], ["flapper_2", "right"], ["card_servo", "close"],
+        ["card_servo", "open"], ["card_servo", "close"],
+        ["card_servo", "open"], ["card_servo", "close"],  # second try, level 3 still tipped
+        ["flapper_2", "right"],  # the level above pushes only once the card has left
         ["flapper_3,flapper_2", "center_right"],
     ]
 
@@ -1003,7 +1001,8 @@ def test_stuck_card_fails_the_deposit_and_the_sort_test(web):
     assert r.status_code == 500 and "bin 3 didn't leave the card servo" in r.get_json()["error"]
     calls = _servo_calls(run)
     assert calls.count(["card_servo", "open"]) == 2
-    assert calls[-1] == ["flapper_2,flapper_1", "center_left"]  # flappers still go back
+    assert ["flapper_1", "left"] not in calls  # never released, so no push
+    assert calls[-1] == ["flapper_2", "center_left"]  # the bin's flapper still goes back
     assert module.servo_test_lock.acquire(blocking=False)
     module.servo_test_lock.release()
 

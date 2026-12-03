@@ -578,7 +578,7 @@ def test_settings_saves_design_and_refuses_change_while_sorting(web):
     assert 'value="ramp" checked' in html
 
     client.post("/settings", data=_settings_form(sorter_design="tower", tower_levels="5"))
-    assert json.loads((root / "storage" / "config.json").read_text())["sorter"] == {"design": "tower", "tower_levels": 5}
+    assert json.loads((root / "storage" / "config.json").read_text())["sorter"] == {"design": "tower", "tower_levels": 5, "bin_capacity": 50}
 
     html = client.post("/settings", data=_settings_form(sorter_design="tower", tower_levels="16")).get_data(as_text=True)
     assert "Tower Levels must be a whole number from 1 to 15" in html
@@ -1063,3 +1063,128 @@ def test_sorting_stops_with_a_reason_when_the_card_sticks(web):
     assert module.sorting_stop_reason is None
     module.sorting_active = False
     assert 'id="stopReason" hidden' in client.get("/").get_data(as_text=True)
+
+
+def test_sort_test_fills_only_the_chosen_bins(web):
+    module, client, root = web
+    _set_design(root, "tower", 5)  # 11 bins
+    assert client.post("/api/servo_test/tower/sort_test", json={"per_bin": 2, "bins": []}).status_code == 400
+    assert client.post("/api/servo_test/tower/sort_test", json={"per_bin": 2, "bins": [3, 12]}).status_code == 400
+    assert client.post("/api/servo_test/tower/sort_test", json={"per_bin": 2, "bins": ["x"]}).status_code == 400
+    assert module.servo_test_lock.acquire(blocking=False)  # refusals never took the lock
+    module.servo_test_lock.release()
+
+    flappers = []
+    def fake_run(cmd, **kwargs):
+        if cmd[1].endswith("servo_controller.py") and cmd[3] in ("left", "right"):
+            flappers.append(cmd[2])
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    with mock.patch.object(module.subprocess, "run", side_effect=fake_run), \
+         mock.patch.object(module.time, "sleep"), \
+         mock.patch.object(module.threading, "Thread", _RunNow):
+        r = client.post("/api/servo_test/tower/sort_test", json={"per_bin": 2, "bins": [9, 2, 11, 2]})
+    assert r.get_json()["success"]
+    status = client.get("/api/servo_test/sort_test").get_json()
+    assert status["outcome"] == "complete" and status["bins"] == [2, 9, 11]
+    assert status["counts"] == {"2": 2, "9": 2, "11": 2} and status["cards"] == status["total"] == 6
+    # Only levels 1 (bin 2) and 5 (bin 9, pushed by level 4) tip; bin 11 is the catch-all.
+    assert set(flappers) == {"flapper_1", "flapper_5", "flapper_4"}
+
+    html = client.get("/servo_test/tower").get_data(as_text=True)
+    assert html.count('<button type="button" class="sort-bin"') == 11 and 'id="sortAllBins"' in html
+
+
+# --- Bin capacity: sorting pauses on a full bin until it's emptied ---
+_BOLT = {"name": "Lightning Bolt", "type": "Instant", "colors": ["R"], "color_identity": ["R"], "cmc": 1.0,
+         "set_symbol": "lea", "collector_number": "161", "game": "mtg"}
+
+
+def _one_card_run(module, sleep_hook, calls=None):
+    """Runs the sorting loop for one Lightning Bolt (bin 1), calling
+    sleep_hook() on every time.sleep. Returns the servo calls."""
+    calls = [] if calls is None else calls
+    def fake_run(cmd, **kwargs):
+        script = os.path.basename(cmd[1])
+        if script == "Read-Card.py":
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(_BOLT) + "\n", stderr="")
+        if script == "servo_controller.py":
+            calls.append(cmd[2:])
+            if cmd[2:] == ["card_servo", "close"]:
+                module.sorting_active = False  # this was the only card
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+    module.box_criteria[1] = module.games.normalize_criteria_value(module.active_game, {"type_tags": ["Instant"]})
+    module.sorting_active = True
+    with mock.patch.object(module.subprocess, "run", side_effect=fake_run), \
+         mock.patch.object(module.time, "sleep", side_effect=lambda s: sleep_hook()):
+        module.sorting_loop()
+    return calls
+
+
+def test_bin_capacity_setting(web):
+    module, client, root = web
+    assert module.read_bin_capacity() == 50
+    assert 'name="bin_capacity"' in client.get("/settings").get_data(as_text=True)
+    client.post("/settings", data=_settings_form(sorter_design="ramp", bin_capacity="30"))
+    cfg = json.loads((root / "storage" / "config.json").read_text())
+    assert cfg["sorter"]["bin_capacity"] == 30 and module.read_bin_capacity() == 30
+    r = client.post("/settings", data=_settings_form(sorter_design="ramp", bin_capacity="0"))
+    assert "Bin Capacity must be" in r.get_data(as_text=True) and module.read_bin_capacity() == 30
+    assert module.sorter_design.bin_capacity({"bin_capacity": "junk"}) == 50
+
+
+def test_full_bin_pauses_sorting_until_emptied(web):
+    module, client, root = web
+    module.bin_counts[1] = 50
+    seen = {}
+
+    def sleep_hook():
+        if module.bin_full and not seen:
+            seen["state"] = module.sorting_state()
+            seen["poll"] = client.get("/get_move_count").get_json()
+            seen["page"] = client.get("/").get_data(as_text=True)
+            assert not any(c == ["flapper_1", "open"] for c in calls_so_far)  # card held, not delivered
+            assert client.post("/api/bins/empty", json={"bin": 1}).get_json()["success"]
+
+    calls_so_far = []
+    calls = _one_card_run(module, sleep_hook, calls_so_far)
+    assert seen["state"] == "paused"
+    assert seen["poll"]["bin_full"] == {"bin": 1, "label": "", "count": 50, "capacity": 50}
+    assert seen["poll"]["sorting_state"] == "paused" and seen["poll"]["bin_capacity"] == 50
+    assert 'id="binFull"' in seen["page"] and "Paused · bin full" in seen["page"]
+    assert ["flapper_1", "open"] in calls  # delivered once emptied
+    assert module.bin_counts[1] == 1 and module.bin_full is None
+    assert module.sorting_stop_reason is None
+
+
+def test_stop_while_paused_sends_the_card_to_the_catch_all(web):
+    module, client, root = web
+    module.bin_counts[1] = 50
+
+    def sleep_hook():
+        if module.bin_full:
+            module.sorting_active = False  # Stop Sorting pressed while paused
+
+    calls = _one_card_run(module, sleep_hook)
+    assert ["flapper_1", "open"] not in calls and ["card_servo", "open"] in calls
+    assert module.bin_counts[1] == 50 and module.bin_counts[10] == 1
+    assert "went to the catch-all (bin 10)" in module.sorting_stop_reason
+
+    # With the catch-all full too, the card stays at the card servo.
+    module.bin_counts[10] = 50
+    calls = _one_card_run(module, sleep_hook)
+    assert ["card_servo", "open"] not in calls
+    assert module.bin_counts[10] == 50 and "catch-all (bin 10) is full" in module.sorting_stop_reason
+
+
+def test_empty_bins_api(web):
+    module, client, root = web
+    module.bin_counts.update({1: 50, 4: 12})
+    module.last_bin = 4
+    assert client.post("/api/bins/empty", json={"bin": 11}).status_code == 400  # ramp has 10
+    assert client.post("/api/bins/empty", json={}).status_code == 400
+    assert client.post("/api/bins/empty", json={"bin": 1}).get_json()["bin_counts"]["1"] == 0
+    assert module.bin_counts[4] == 12
+    assert 'full' not in client.get("/").get_data(as_text=True).split('id="binTile4"')[0].rsplit("<div", 1)[1]
+    assert client.post("/api/bins/empty", json={"bin": "all"}).get_json()["success"]
+    assert all(n == 0 for n in module.bin_counts.values()) and module.last_bin is None

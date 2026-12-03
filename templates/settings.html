@@ -341,6 +341,15 @@
                     Failed reads and cards that match no bin go to the catch-all. Bin criteria are kept for every bin,
                     so lowering the level count or switching design only hides bins; it doesn't clear them.
                 </p>
+
+                <label for="bin_capacity">Bin Capacity (cards per bin, 1&ndash;{{ max_bin_capacity }}):</label>
+                <input type="number" id="bin_capacity" name="bin_capacity" min="1" max="{{ max_bin_capacity }}" step="1"
+                    value="{{ bin_capacity }}" style="width: 100px; padding: 8px; margin-top: 5px;">
+                <p style="margin-top: 8px; opacity: 0.8;">
+                    The same for every bin. When a card is headed for a bin that already holds this many, sorting
+                    pauses with the card held until you mark that bin (or every bin) emptied on Live Sorting.
+                    It can be changed while sorting.
+                </p>
             </div>
         </details>
 

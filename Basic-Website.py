@@ -80,6 +80,7 @@ do_credits = None  # Cached remaining_credits from DO Serverless backend
 bin_counts = {i: 0 for i in range(1, sorter_design.MAX_BIN_COUNT + 1)}  # In-memory only; resets on restart.
 last_bin = None  # Bin the most recent card went to (highlighted on Live Sorting)
 sorting_stop_reason = None  # Why sorting stopped on its own (Live Sorting banner); cleared on Start
+bin_full = None  # While sorting waits for a full bin to be emptied: {"bin", "label", "count", "capacity"}
 
 # Initialize pigpio globally
 pi = pigpio.pi()
@@ -557,6 +558,45 @@ def deliver_card(design, selected_box):
         raise CardStuckError(f"The card for bin {selected_box} didn't leave the card servo: sensor 2 was "
                              f"still blocked after {CARD_RELEASE_ATTEMPTS} releases.")
 
+def read_bin_capacity(config=None):
+    """Cards each bin holds before sorting pauses for it (Settings -> Sorter Design)."""
+    return sorter_design.bin_capacity((config if config is not None else read_config()).get("sorter"))
+
+def bin_has_room(bin_num):
+    with stats_lock:
+        return bin_counts[bin_num] < read_bin_capacity()
+
+def wait_for_bin_room(design, bin_num):
+    """Pauses sorting while bin_num is full, with the card for it held at the
+    card servo; Live Sorting shows the bin_full popup meanwhile. Returns True
+    once the bin is emptied (or the capacity raised), False if Stop is pressed
+    first. Bin counts only go down when the user says a bin was emptied."""
+    global bin_full
+    announced = False
+    while True:
+        capacity = read_bin_capacity()
+        with stats_lock:
+            count = bin_counts[bin_num]
+            if count < capacity:
+                bin_full = None
+                if announced:
+                    print(f"Bin {bin_num} emptied, sorting resumes.")
+                return True
+            bin_full = {"bin": bin_num, "label": sorter_design.bin_label(design, bin_num),
+                        "count": count, "capacity": capacity}
+        if not announced:
+            print(f"Bin {bin_num} is full ({count}/{capacity}). Sorting paused until it's emptied.")
+            announced = True
+        if not sorting_active:
+            with stats_lock:
+                bin_full = None
+            return False
+        time.sleep(0.5)
+
+def catch_all_full_reason(catch_all):
+    return (f"Sorting stopped with a card still at the card servo, because the catch-all (bin {catch_all}) "
+            "is full. Empty it, then press Release Card on the calibration page to drop the card there.")
+
 def sorting_loop():
     global move_count, monthly_move_count, sorting_active, sorting_thread, csv_enabled, card_identified_url, failed_read_count, do_credits
     global card_identified_name, card_identified_set, card_identified_collector_number, bin_counts, last_bin
@@ -610,6 +650,10 @@ def sorting_loop():
                 # Stop was requested while this card was being physically fed. It's
                 # already in the machine, so skip the slow OCR/Scryfall read and just
                 # release it to the catch-all bin instead of running a full cycle.
+                if not bin_has_room(_catch_all):
+                    print("Stop requested during feed, but the catch-all is full; the card stays at the card servo.")
+                    sorting_stop_reason = catch_all_full_reason(_catch_all)
+                    break
                 print(f"Stop requested during feed. Releasing in-flight card to bin {_catch_all} without reading.")
                 deliver_card(_design, _catch_all)
                 update_images({})
@@ -738,6 +782,19 @@ def sorting_loop():
             
             print(f"Selected Box: {selected_box} for card: {card}")
 
+            # A full bin pauses sorting, holding this card, until it's emptied.
+            if not wait_for_bin_room(_design, selected_box):
+                # Stop was pressed while paused: like a stop mid-feed, the
+                # waiting card goes to the catch-all, if that has room.
+                if selected_box != _catch_all and bin_has_room(_catch_all):
+                    print(f"Stopped while bin {selected_box} was full; sending its card to bin {_catch_all}.")
+                    sorting_stop_reason = (f"Sorting stopped while bin {selected_box} was full; the card waiting "
+                                           f"for it went to the catch-all (bin {_catch_all}).")
+                    selected_box = _catch_all
+                else:
+                    sorting_stop_reason = catch_all_full_reason(_catch_all)
+                    break
+
             # Process the card.
             deliver_card(_design, selected_box)
             
@@ -776,10 +833,10 @@ def sorting_loop():
         time.sleep(0.5)
 
 def sorting_state():
-    """"running", "stopping" (Stop was pressed and the last card is still
-    being released) or "idle"."""
+    """"running", "paused" (waiting for a full bin to be emptied), "stopping"
+    (Stop was pressed and the last card is still being released) or "idle"."""
     if sorting_active:
-        return "running"
+        return "paused" if bin_full else "running"
     thread = sorting_thread
     return "stopping" if thread is not None and thread.is_alive() else "idle"
 
@@ -949,6 +1006,7 @@ def index():
             or ("A sort test is running on the calibration page; sorting can't start until it ends."
                 if sort_test_running() else None),
         stop_reason=sorting_stop_reason if _sorting_state == "idle" else None,
+        bin_capacity=read_bin_capacity(_live_config),
         form_field_name=games.form_field_name,
         moves=_moves,
         monthly_moves=_monthly,
@@ -1006,7 +1064,32 @@ def get_move_count_route():
         "last_bin": _last_bin,
         "sorting_state": _state,
         "stop_reason": sorting_stop_reason if _state == "idle" else None,
+        "bin_full": bin_full if _state == "paused" else None,
+        "bin_capacity": read_bin_capacity(),
     })
+
+@app.route("/api/bins/empty", methods=["POST"])
+def api_bins_empty():
+    """The user emptied a bin ({"bin": n}) or every bin ({"bin": "all"}):
+    its count goes back to 0, so sorting paused on a full bin carries on."""
+    global bin_counts, last_bin
+    which = (request.get_json(silent=True) or {}).get("bin")
+    bins = sorter_design.bin_count(read_design())
+    with stats_lock:
+        if which == "all":
+            bin_counts = {i: 0 for i in range(1, sorter_design.MAX_BIN_COUNT + 1)}
+            last_bin = None
+        else:
+            try:
+                n = int(which)
+            except (TypeError, ValueError):
+                n = 0
+            if not 1 <= n <= bins:
+                return jsonify({"success": False, "error": "Unknown bin."}), 400
+            bin_counts[n] = 0
+        counts = dict(bin_counts)
+    print(f"Bin {'counts all' if which == 'all' else which} reset to 0 (emptied).")
+    return jsonify({"success": True, "bin_counts": counts})
 
 @app.route("/update_bin_criteria", methods=["POST"])
 def update_bin_criteria():
@@ -1248,6 +1331,8 @@ def render_settings(config, error=None, games_message=None):
         saved=session.pop("settings_saved", False),
         design=read_design(config),
         max_tower_levels=sorter_design.MAX_TOWER_LEVELS,
+        bin_capacity=read_bin_capacity(config),
+        max_bin_capacity=sorter_design.MAX_BIN_CAPACITY,
     )
 
 @app.route("/settings", methods=["GET", "POST"])
@@ -1377,12 +1462,19 @@ def settings():
                     error = f"Tower Levels must be a whole number from 1 to {sorter_design.MAX_TOWER_LEVELS}."
                     return render_settings(config, error)
                 new_design = sorter_design.normalize({"design": request.form.get("sorter_design"), "tower_levels": levels})
+                try:
+                    capacity = int(request.form.get("bin_capacity") or read_bin_capacity(config))
+                except ValueError:
+                    capacity = 0
+                if not 1 <= capacity <= sorter_design.MAX_BIN_CAPACITY:
+                    error = f"Bin Capacity must be a whole number from 1 to {sorter_design.MAX_BIN_CAPACITY}."
+                    return render_settings(config, error)
                 with lock:
                     _sorting = sorting_active
                 if _sorting and new_design != current_design:
                     error = "Stop sorting before changing the sorter design."
                     return render_settings(config, error)
-                config["sorter"] = new_design
+                config["sorter"] = dict(new_design, bin_capacity=capacity)
             if write_config(config):
                 # Stay on Settings; the message shows once (a refresh won't repeat it).
                 session["settings_saved"] = True
@@ -1974,11 +2066,11 @@ def sort_test_status():
         status["elapsed"] = round((status.get("finished") or time.time()) - status["started"])
     return status
 
-def run_sort_test(design_name, design, per_bin):
-    """The sort test's thread. The caller holds servo_test_lock for it; it's
+def run_sort_test(design_name, design, per_bin, bins):
+    """The sort test's thread: fills each of bins (the ones chosen on the
+    page) with per_bin cards. The caller holds servo_test_lock for it; it's
     released here when the run ends. Stop is checked before each feed, so a
     card already fed is always deposited."""
-    bins = range(1, sorter_design.bin_count(design) + 1)
     counts = {b: 0 for b in bins}
 
     def update(**fields):
@@ -2033,20 +2125,27 @@ def api_sort_test_start(design_name):
         per_bin = 0
     if not 1 <= per_bin <= SORT_TEST_MAX_PER_BIN:
         return jsonify({"success": False, "error": f"Cards per bin must be 1 to {SORT_TEST_MAX_PER_BIN}."}), 400
+    design = dict(read_design(), design=design_name)
+    all_bins = list(range(1, sorter_design.bin_count(design) + 1))
+    chosen = payload.get("bins", all_bins)  # every bin unless the page picked some
+    try:
+        bins = sorted({int(b) for b in chosen})
+    except (TypeError, ValueError):
+        bins = []
+    if not bins or not set(bins) <= set(all_bins):
+        return jsonify({"success": False, "error": "Choose at least one bin for the test."}), 400
     refusal = servo_test_refusal()  # also refuses while a sort test runs
     if refusal:
         return refusal
     if not servo_test_lock.acquire(timeout=15):
         return jsonify({"success": False, "error": "Servos are busy, try again."}), 409
-    design = dict(read_design(), design=design_name)
-    bins = sorter_design.bin_count(design)
     with sort_test_lock:
         sort_test.clear()
         sort_test.update(running=True, stop_requested=False, design=design_name, per_bin=per_bin,
-                         bins=bins, total=per_bin * bins, counts={b: 0 for b in range(1, bins + 1)},
+                         bins=bins, total=per_bin * len(bins), counts={b: 0 for b in bins},
                          cards=0, current_bin=None, step="Moving every flapper to rest",
                          outcome=None, error=None, output="", started=time.time(), finished=None)
-    threading.Thread(target=run_sort_test, args=(design_name, design, per_bin), daemon=True).start()
+    threading.Thread(target=run_sort_test, args=(design_name, design, per_bin, bins), daemon=True).start()
     return jsonify({"success": True, "status": sort_test_status()})
 
 @app.route("/api/servo_test/sort_test", methods=["GET"])

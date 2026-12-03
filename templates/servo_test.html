@@ -150,7 +150,7 @@
             display: flex;
             flex-wrap: wrap;
             gap: 6px;
-            margin-top: 8px;
+            margin-top: 6px;
         }
         .sort-bin {
             min-width: 64px;
@@ -159,9 +159,30 @@
             border: 1.5px solid transparent;
             background: var(--tile-bg);
             text-align: center;
+            font: inherit;
             font-size: 0.78rem;
             color: var(--muted);
             line-height: 1.25;
+            cursor: pointer;
+        }
+        .sort-bin:hover:not(:disabled) { border-color: var(--border); }
+        .sort-bin:disabled { cursor: default; }
+        /* Left out of the test: click again to put it back */
+        .sort-bin.excluded {
+            opacity: 0.45;
+            border: 1.5px dashed var(--border);
+            background: transparent;
+        }
+        .sort-bin.excluded b { text-decoration: line-through; }
+        .sort-bins-head {
+            display: flex;
+            align-items: baseline;
+            gap: 10px;
+            margin-top: 8px;
+        }
+        .sort-bins-head button {
+            padding: 2px 10px;
+            font-size: 0.8rem;
         }
         .sort-bin b {
             display: block;
@@ -417,7 +438,7 @@
     <div class="panel sort-test" id="sortTest" data-design="{{ page_design }}">
         <div class="deposit-head">
             <h2>Sort Test</h2>
-            <span class="hint">Feeds cards and drops each into a random bin until every bin, catch-all included, has this
+            <span class="hint">Feeds cards and drops each into a random chosen bin until every chosen bin has this
                 many: the feed and sorting mechanism without card recognition. Stop finishes the card in progress.</span>
         </div>
         <div class="sort-test-controls">
@@ -433,12 +454,17 @@
             <span class="hint" id="sortTestTime"></span>
         </div>
         <div class="sort-progress"><div class="sort-progress-bar" id="sortTestBar"></div></div>
+        <div class="sort-bins-head">
+            <span class="hint">Click a bin to leave it out of the test, or click it again to put it back.</span>
+            <button type="button" class="secondary" id="sortAllBins">All bins</button>
+        </div>
         <div class="sort-bins">
             {% for b in deposit_bins %}
-            <div class="sort-bin" data-bin="{{ b.num }}" title="Bin {{ b.num }}{% if b.label %} · {{ b.label }}{% endif %}">
+            <button type="button" class="sort-bin" data-bin="{{ b.num }}" aria-pressed="true"
+                    title="Bin {{ b.num }}{% if b.label %} · {{ b.label }}{% endif %}">
                 <span>Bin {{ b.num }}</span>
                 <b><span class="sort-count">0</span>/<span class="sort-target">5</span></b>
-            </div>
+            </button>
             {% endfor %}
         </div>
     </div>
@@ -607,9 +633,52 @@
                 const text = document.getElementById("sortTestText");
                 const timeEl = document.getElementById("sortTestTime");
                 const statusRow = text.parentElement;
-                const binCount = box.querySelectorAll(".sort-bin").length;
+                const tiles = Array.from(box.querySelectorAll(".sort-bin"));
+                const allBinsBtn = document.getElementById("sortAllBins");
+                const STORE_KEY = "bbg-sort-test-bins-" + box.dataset.design;
                 let wasRunning = false;
+                let running = false;
+                let runBins = null;  // the bins of the run being shown, while it runs
                 let pollTimer = null;
+
+                // Which bins the next run fills: every bin unless some were
+                // left out (remembered in this browser, per design).
+                let chosen = new Set(tiles.map(t => t.dataset.bin));
+                try {
+                    const saved = JSON.parse(localStorage.getItem(STORE_KEY) || "null");
+                    if (Array.isArray(saved)) {
+                        const valid = saved.map(String).filter(b => chosen.has(b));
+                        if (valid.length) chosen = new Set(valid);
+                    }
+                } catch (e) { /* storage blocked: start with every bin */ }
+                function saveChosen() {
+                    try { localStorage.setItem(STORE_KEY, JSON.stringify(Array.from(chosen))); } catch (e) {}
+                }
+                function showChosen() {
+                    const shown = running && runBins ? runBins : chosen;
+                    tiles.forEach(function (tile) {
+                        const on = shown.has(tile.dataset.bin);
+                        tile.classList.toggle("excluded", !on);
+                        tile.setAttribute("aria-pressed", on ? "true" : "false");
+                        tile.disabled = running;
+                    });
+                    allBinsBtn.disabled = running || chosen.size === tiles.length;
+                    showTotal();
+                }
+                tiles.forEach(function (tile) {
+                    tile.addEventListener("click", function () {
+                        if (running) return;
+                        const b = tile.dataset.bin;
+                        if (chosen.has(b)) chosen.delete(b); else chosen.add(b);
+                        saveChosen();
+                        showChosen();
+                    });
+                });
+                allBinsBtn.addEventListener("click", function () {
+                    chosen = new Set(tiles.map(t => t.dataset.bin));
+                    saveChosen();
+                    showChosen();
+                });
 
                 function mmss(seconds) {
                     const s = Math.max(0, Math.round(seconds));
@@ -617,18 +686,21 @@
                 }
                 function showTotal() {
                     const n = parseInt(perBin.value, 10) || 0;
-                    document.getElementById("sortTestTotal").textContent =
-                        n > 0 ? "= " + n * binCount + " cards over " + binCount + " bins" : "";
+                    const count = chosen.size;
+                    document.getElementById("sortTestTotal").textContent = !count ? "No bins chosen"
+                        : n > 0 ? "= " + n * count + " cards over " + count + " bin" + (count === 1 ? "" : "s") : "";
+                    startBtn.disabled = running || !count;
                 }
                 perBin.addEventListener("input", showTotal);
-                showTotal();
+                showChosen();
 
                 function render(s) {
-                    const running = !!s.running;
+                    running = !!s.running;
                     const here = s.design === box.dataset.design;  // a run of this page's design
+                    runBins = here && Array.isArray(s.bins) ? new Set(s.bins.map(String)) : null;
                     document.body.classList.toggle("sort-testing", running);
-                    startBtn.disabled = running;
                     perBin.disabled = running;
+                    showChosen();
                     stopBtn.disabled = !running || s.stop_requested;
                     statusRow.className = "sort-test-status" + (!running && s.outcome ? " " + s.outcome : "");
 
@@ -636,7 +708,7 @@
                     if (running) {
                         text.textContent = (s.stop_requested ? "Stopping after this card · " : (s.step || "Running") + " · ") + done;
                     } else if (s.outcome === "complete") {
-                        text.textContent = "Complete: " + done + ", every bin filled.";
+                        text.textContent = "Complete: " + done + ", every chosen bin filled.";
                     } else if (s.outcome === "stopped") {
                         text.textContent = "Stopped after " + done + ".";
                     } else if (s.outcome === "failed") {
@@ -653,7 +725,7 @@
                         (s.total ? 100 * s.cards / s.total : 0) + "%";
 
                     if (here && s.counts) {
-                        box.querySelectorAll(".sort-bin").forEach(function (tile) {
+                        tiles.forEach(function (tile) {
                             const n = s.counts[tile.dataset.bin] || 0;
                             tile.querySelector(".sort-count").textContent = n;
                             tile.querySelector(".sort-target").textContent = s.per_bin;
@@ -688,11 +760,13 @@
 
                 startBtn.addEventListener("click", async function () {
                     const n = parseInt(perBin.value, 10);
-                    if (!confirm("Run " + n * binCount + " cards through the sorter (" + n + " per bin)? " +
+                    const bins = tiles.map(t => t.dataset.bin).filter(b => chosen.has(b)).map(Number);
+                    const which = bins.length === tiles.length ? "every bin" : "bin" + (bins.length === 1 ? " " : "s ") + bins.join(", ");
+                    if (!confirm("Run " + n * bins.length + " cards through the sorter (" + n + " per bin, " + which + ")? " +
                                  "Load at least that many cards first.")) return;
                     try {
-                        const result = await post("/api/servo_test/" + DESIGN + "/sort_test", { per_bin: n });
-                        log("Sort test started: " + n + " per bin, " + n * binCount + " cards.");
+                        const result = await post("/api/servo_test/" + DESIGN + "/sort_test", { per_bin: n, bins: bins });
+                        log("Sort test started: " + n + " per bin into " + which + ", " + n * bins.length + " cards.");
                         render(result.status);
                         poll();
                     } catch (e) {

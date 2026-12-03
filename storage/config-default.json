@@ -14,7 +14,8 @@
     "scryfall_search_url": "https://api.scryfall.com/cards/named?fuzzy={}",
     "sorter": {
         "design": "ramp",
-        "tower_levels": 3
+        "tower_levels": 3,
+        "bin_capacity": 50
     },
     "flappers": {
         "flapper_1": {

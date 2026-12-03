@@ -280,6 +280,14 @@
         .run-status.stopping .run-dot {
             background: #e67e22;
         }
+        .run-status.paused {
+            background: var(--danger-soft-bg);
+            color: var(--danger-soft-ink);
+        }
+        .run-status.paused .run-dot {
+            background: var(--danger);
+            animation: run-pulse 1.2s ease-in-out infinite;
+        }
         @keyframes run-pulse {
             50% { opacity: 0.35; }
         }
@@ -398,6 +406,54 @@
         .bin-count-tile.last {
             border: 1.5px solid var(--accent);
             background: var(--accent-soft);
+        }
+        /* At capacity: the next card for it pauses sorting */
+        .bin-count-tile.full {
+            border: 1.5px solid var(--danger);
+            background: var(--danger-soft-bg);
+        }
+        .bin-count-tile.full .stat-value { color: var(--danger-soft-ink); }
+
+        /* Bin full popup: sorting waits until the bin is marked emptied */
+        .bin-full-overlay {
+            position: fixed;
+            inset: 0;
+            z-index: 1000;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            padding: 16px;
+            background: rgba(0, 0, 0, 0.5);
+        }
+        .bin-full-overlay[hidden] { display: none; }
+        .bin-full-dialog {
+            width: min(540px, 100%);
+            padding: 22px 24px;
+            border-radius: 10px;
+            border-top: 5px solid var(--danger);
+            background: var(--card-bg);
+            color: var(--text);
+            box-shadow: 0 12px 40px rgba(0, 0, 0, 0.35);
+        }
+        .bin-full-dialog h2 {
+            margin: 0 0 8px;
+            color: var(--ink);
+            font-size: 1.35rem;
+        }
+        .bin-full-dialog p {
+            margin: 0 0 10px;
+            line-height: 1.45;
+        }
+        .bin-full-actions {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 8px;
+            margin-top: 16px;
+        }
+        .bin-full-actions .btn { white-space: nowrap; }
+        .bin-full-error {
+            color: var(--danger);
+            font-size: 0.9rem;
         }
         .bin-count-tile.flash {
             animation: bin-flash 1.2s ease-out;
@@ -755,12 +811,12 @@
 
                     <div class="primary-actions">
                         <span class="run-status {{ sorting_state }}" id="runStatus" role="status">
-                            <span class="run-dot"></span><span id="runStatusText">{{ {'running': 'Sorting', 'stopping': 'Stopping…', 'idle': 'Idle'}[sorting_state] }}</span>
+                            <span class="run-dot"></span><span id="runStatusText">{{ {'running': 'Sorting', 'paused': 'Paused · bin full', 'stopping': 'Stopping…', 'idle': 'Idle'}[sorting_state] }}</span>
                         </span>
                         <button type="submit" name="start_sorting" class="btn btn-primary" id="startBtn"
                                 {{ 'disabled' if sorting_state != 'idle' else '' }}>Start Sorting</button>
                         <button type="submit" name="stop_sorting" class="btn btn-secondary" id="stopBtn"
-                                {{ 'disabled' if sorting_state != 'running' else '' }}>Stop Sorting</button>
+                                {{ 'disabled' if sorting_state not in ('running', 'paused') else '' }}>Stop Sorting</button>
                     </div>
 
                     <div class="stat-row">
@@ -801,13 +857,14 @@
 
                     <div class="card bin-count-card">
                         <div class="bin-count-header">
-                            <span class="card-label" style="margin-bottom: 0;">Cards Per Bin</span>
+                            <span class="card-label" style="margin-bottom: 0;">Cards Per Bin
+                                <span class="bin-where" style="display: inline;" id="binCapacityHint">· each holds {{ bin_capacity }}</span></span>
                             <button type="submit" name="clear_bin_counts" class="btn btn-tertiary"
                                 data-confirm="Clear the cards-per-bin counters?">Clear Bin Counts</button>
                         </div>
                         <div class="bin-count-grid">
                             {% for i in range(1, bin_count + 1) %}
-                            <div class="bin-count-tile{{ ' catch-all' if i == catch_all_bin else '' }}{{ ' last' if i == last_bin else '' }}"
+                            <div class="bin-count-tile{{ ' catch-all' if i == catch_all_bin else '' }}{{ ' last' if i == last_bin else '' }}{{ ' full' if bin_counts.get(i, 0) >= bin_capacity else '' }}"
                                  id="binTile{{ i }}">
                                 <span class="stat-label">Bin {{ i }}</span>
                                 <span class="stat-value" id="binCount{{ i }}">{{ bin_counts.get(i, 0) }}</span>
@@ -875,13 +932,13 @@
 
         // Reflects the sorting state from polling, so a run that stops on its
         // own (feed failure, unsupported game) shows without a reload.
-        const RUN_LABELS = { running: "Sorting", stopping: "Stopping\u2026", idle: "Idle" };
+        const RUN_LABELS = { running: "Sorting", paused: "Paused \u00b7 bin full", stopping: "Stopping\u2026", idle: "Idle" };
         function setSortingState(state) {
             if (!RUN_LABELS[state]) return;
             document.getElementById("runStatus").className = "run-status " + state;
             document.getElementById("runStatusText").textContent = RUN_LABELS[state];
             document.getElementById("startBtn").disabled = state !== "idle";
-            document.getElementById("stopBtn").disabled = state !== "running";
+            document.getElementById("stopBtn").disabled = state !== "running" && state !== "paused";
             document.querySelectorAll("#gameSwitcher .game-pill:not(.active)").forEach(function (pill) {
                 pill.disabled = state !== "idle";
                 pill.title = state !== "idle" ? "Stop sorting before switching games" : "";
@@ -947,9 +1004,13 @@
                         for (let i = 1; i <= {{ bin_count }}; i++) {
                             const binEl = document.getElementById("binCount" + i);
                             if (binEl) binEl.innerText = data.bin_counts[i] ?? 0;
+                            const tileEl = document.getElementById("binTile" + i);
+                            if (tileEl) tileEl.classList.toggle("full", (data.bin_counts[i] ?? 0) >= data.bin_capacity);
                         }
                     }
                     showLastBin(data.last_bin, data.moves);
+                    document.getElementById("binCapacityHint").textContent = "\u00b7 each holds " + data.bin_capacity;
+                    showBinFull(data.bin_full);
                 })
                 .catch(error => console.error("Error fetching counts:", error));
         }
@@ -1203,5 +1264,81 @@
         });
     </script>
 
+    {# Sorting pauses here when the next card's bin is full (see wait_for_bin_room). #}
+    <div class="bin-full-overlay" id="binFull" hidden>
+        <div class="bin-full-dialog" role="alertdialog" aria-modal="true" aria-labelledby="binFullTitle" aria-describedby="binFullText">
+            <h2 id="binFullTitle">Bin is full</h2>
+            <p id="binFullText"></p>
+            <p>Empty it, then press <strong id="binFullBtnName">Bin Emptied</strong>. Sorting carries on by itself.</p>
+            <div class="bin-full-actions">
+                <button type="button" class="btn btn-primary" id="binFullEmptied">Bin Emptied</button>
+                <button type="button" class="btn btn-secondary" id="binFullAll">All Bins Emptied</button>
+                <button type="button" class="btn btn-secondary" id="binFullStop">Stop Sorting</button>
+            </div>
+            <p class="bin-full-error" id="binFullError" hidden></p>
+        </div>
+    </div>
+    <script>
+        // Bin full popup, driven by updateCounts(). Marking a bin emptied sets
+        // its count back to 0, which lets the paused card through.
+        const binFull = {
+            overlay: document.getElementById("binFull"),
+            shownBin: null,
+            emptied: null,  // {bin, at}: hide a stale "full" for that bin until the server catches up
+        };
+        function showBinFull(info) {
+            if (info && binFull.emptied && binFull.emptied.bin === info.bin && Date.now() - binFull.emptied.at < 2500) {
+                info = null;
+            }
+            if (!info) {
+                binFull.overlay.hidden = true;
+                binFull.shownBin = null;
+                return;
+            }
+            if (binFull.shownBin !== info.bin) {
+                document.getElementById("binFullError").hidden = true;
+                binFull.overlay.querySelectorAll("button").forEach(b => b.disabled = false);
+            }
+            const where = info.label ? " \u00b7 " + info.label : "";
+            document.getElementById("binFullTitle").textContent = "Bin " + info.bin + " is full";
+            document.getElementById("binFullText").textContent =
+                "Bin " + info.bin + where + " holds " + info.count + " of " + info.capacity +
+                " cards. Sorting is paused, holding the next card for it at the card servo.";
+            document.getElementById("binFullEmptied").textContent = "Bin " + info.bin + " Emptied";
+            document.getElementById("binFullBtnName").textContent = "Bin " + info.bin + " Emptied";
+            const opening = binFull.overlay.hidden;
+            binFull.overlay.hidden = false;
+            binFull.shownBin = info.bin;
+            if (opening) document.getElementById("binFullEmptied").focus();
+        }
+        async function markEmptied(which) {
+            const buttons = binFull.overlay.querySelectorAll("button");
+            const errorEl = document.getElementById("binFullError");
+            buttons.forEach(b => b.disabled = true);
+            try {
+                const r = await fetch("/api/bins/empty", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ bin: which }),
+                });
+                const result = await r.json();
+                if (!r.ok || !result.success) throw new Error(result.error || ("HTTP " + r.status));
+                binFull.emptied = { bin: binFull.shownBin, at: Date.now() };
+                showBinFull(null);
+                updateCounts();
+            } catch (e) {
+                errorEl.textContent = "Couldn't reset the count: " + e.message;
+                errorEl.hidden = false;
+            } finally {
+                buttons.forEach(b => b.disabled = false);
+            }
+        }
+        document.getElementById("binFullEmptied").addEventListener("click", () => markEmptied(binFull.shownBin));
+        document.getElementById("binFullAll").addEventListener("click", () => markEmptied("all"));
+        document.getElementById("binFullStop").addEventListener("click", function () {
+            this.disabled = true;
+            document.getElementById("stopBtn").click();  // the page's own Stop Sorting
+        });
+    </script>
 </body>
 </html>

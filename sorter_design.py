@@ -26,6 +26,10 @@ DESIGNS = (RAMP, TOWER)
 RAMP_BIN_COUNT = 10
 MAX_TOWER_LEVELS = 15  # flappers 10-15 use the PCA9685's spare channels 10-15
 DEFAULT_TOWER_LEVELS = 3
+# How many cards a bin holds before sorting pauses for it to be emptied: one
+# setting for every bin (config["sorter"]["bin_capacity"]).
+DEFAULT_BIN_CAPACITY = 50
+MAX_BIN_CAPACITY = 1000
 MAX_BIN_COUNT = 2 * MAX_TOWER_LEVELS + 1  # bins kept per game, for the largest tower
 RAMP_FLAPPERS = [f"flapper_{i}" for i in range(1, RAMP_BIN_COUNT)]
 
@@ -46,6 +50,15 @@ def normalize(raw):
         levels = DEFAULT_TOWER_LEVELS
     return {"design": design, "tower_levels": max(1, min(MAX_TOWER_LEVELS, levels))}
 
+
+
+def bin_capacity(raw):
+    """config["sorter"] -> the cards each bin holds (DEFAULT_BIN_CAPACITY if unset)."""
+    try:
+        capacity = int((raw if isinstance(raw, dict) else {}).get("bin_capacity", DEFAULT_BIN_CAPACITY))
+    except (TypeError, ValueError):
+        return DEFAULT_BIN_CAPACITY
+    return max(1, min(MAX_BIN_CAPACITY, capacity))
 
 def bin_count(design):
     if design["design"] == TOWER:

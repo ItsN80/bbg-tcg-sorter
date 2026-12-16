@@ -1,3 +1,20 @@
 title: BBG TCG Sorter
 description: Documentation and build guides for the BBG TCG Card Sorter
 theme: minima
+
+# Page titles are already shown by the theme, so don't repeat the first heading.
+titles_from_headings:
+  enabled: true
+  strip_title: true
+  collections: true
+
+# Menu at the top of every page (see _includes/header.html).
+top_nav:
+  - label: Home
+    url: /
+  - label: Assembly Guide
+    url: /assembly-guide/
+  - label: Bill of Materials
+    url: /bill-of-materials.html
+  - label: Game Packs
+    url: /game-packs.html

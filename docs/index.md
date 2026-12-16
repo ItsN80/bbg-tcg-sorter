@@ -1,8 +1,6 @@
 ---
-title: BBG TCG Sorter — Documentation
+title: BBG TCG Sorter
 ---
-
-# BBG TCG Sorter
 
 Documentation for the BBG TCG Card Sorter — an automated trading card sorter built on a Raspberry Pi 4.
 

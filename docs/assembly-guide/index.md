@@ -1,8 +1,8 @@
 ---
-title: BBG TCG Card Sorter — Assembly Guide
+title: Assembly Guide
 ---
 
-# Bearly Board Gaming — Trading Card Game Sorter STL Assembly Guide
+Build instructions for the Bearly Board Gaming trading card sorter. There are two versions, so pick the one you are building:
 
 <style>
 .tw-pick, .tw-grid { display: grid; gap: 16px; margin: 0 0 24px; }
@@ -11,17 +11,17 @@ title: BBG TCG Card Sorter — Assembly Guide
 .tw-pick a, .tw-card { display: block; border: 1px solid #d5dae1; border-radius: 8px; padding: 12px; color: inherit; background: #fff; }
 .tw-pick a:hover, .tw-card:hover, .tw-pick a:focus, .tw-card:focus { border-color: #2a7ae2; text-decoration: none; }
 .tw-pick strong, .tw-card strong { display: block; color: #2a7ae2; }
+.tw-pick strong { font-size: 20px; }
+.tw-pick em { display: block; margin-top: 8px; color: #1c5fb8; font-style: normal; font-weight: 600; }
 .tw-card img { display: block; width: 100%; height: auto; border-radius: 4px; margin-bottom: 10px; }
 .tw-card span { display: block; }
 .tw-card small { color: #667; }
 .tw-hero { display: block; width: 100%; max-width: 460px; height: auto; margin: 0 auto 16px; border-radius: 8px; }
 </style>
 
-<h2 id="choose-your-version">Choose your version</h2>
-
-<div class="tw-pick">
-  <a href="#tower-version"><strong>Tower version</strong>Five levels stacked between two upright pegboards, with ten bins at the sides.</a>
-  <a href="#ramp-version"><strong>Ramp version</strong>The original design, with nine flappers along a ramp.</a>
+<div class="tw-pick" id="choose-your-version">
+  <a href="#tower-version"><strong>Tower version</strong>Five levels stacked between two upright pegboards, with ten bins at the sides.<em>Go to the Tower booklets ↓</em></a>
+  <a href="#ramp-version"><strong>Ramp version</strong>The original design, with nine flappers along a ramp.<em>Go to the Ramp guide ↓</em></a>
 </div>
 
 <h2 id="tower-version">Tower version</h2>

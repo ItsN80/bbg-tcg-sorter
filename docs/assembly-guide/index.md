@@ -4,9 +4,90 @@ title: BBG TCG Card Sorter — Assembly Guide
 
 # Bearly Board Gaming — Trading Card Game Sorter STL Assembly Guide
 
+<style>
+.tw-pick, .tw-grid { display: grid; gap: 16px; margin: 0 0 24px; }
+.tw-pick { grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); }
+.tw-grid { grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); }
+.tw-pick a, .tw-card { display: block; border: 1px solid #d5dae1; border-radius: 8px; padding: 12px; color: inherit; background: #fff; }
+.tw-pick a:hover, .tw-card:hover, .tw-pick a:focus, .tw-card:focus { border-color: #2a7ae2; text-decoration: none; }
+.tw-pick strong, .tw-card strong { display: block; color: #2a7ae2; }
+.tw-card img { display: block; width: 100%; height: auto; border-radius: 4px; margin-bottom: 10px; }
+.tw-card span { display: block; }
+.tw-card small { color: #667; }
+.tw-hero { display: block; width: 100%; max-width: 460px; height: auto; margin: 0 auto 16px; border-radius: 8px; }
+</style>
+
+<h2 id="choose-your-version">Choose your version</h2>
+
+<div class="tw-pick">
+  <a href="#tower-version"><strong>Tower version</strong>Five levels stacked between two upright pegboards, with ten bins at the sides.</a>
+  <a href="#ramp-version"><strong>Ramp version</strong>The original design, with nine flappers along a ramp.</a>
+</div>
+
+<h2 id="tower-version">Tower version</h2>
+
+<img class="tw-hero" src="tower/overview.jpg" alt="Finished Tower card sorter between two pegboards" width="900" height="900">
+
+<p>Seven illustrated booklets, one step per page. Build booklets 1 to 6 in any order, then bring everything together with booklet 7. Click a booklet to read, download or print it (US Letter, landscape).</p>
+
+<div class="tw-grid">
+  <a class="tw-card" href="tower/1-base.pdf">
+    <img src="tower/1-base.jpg" alt="Cover of the Base booklet" width="640" height="495" loading="lazy">
+    <strong>1. Base</strong>
+    <span>Motors, wheels and Hopper</span>
+    <small>PDF · 18 pages · 6.0 MB</small>
+  </a>
+  <a class="tw-card" href="tower/2-scanner.pdf">
+    <img src="tower/2-scanner.jpg" alt="Cover of the Scanner booklet" width="640" height="495" loading="lazy">
+    <strong>2. Scanner</strong>
+    <span>Sensors, Card Kicker and camera</span>
+    <small>PDF · 14 pages · 4.5 MB</small>
+  </a>
+  <a class="tw-card" href="tower/3-raspberry-pi-mount.pdf">
+    <img src="tower/3-raspberry-pi-mount.jpg" alt="Cover of the Raspberry Pi Mount booklet" width="640" height="495" loading="lazy">
+    <strong>3. Raspberry Pi Mount</strong>
+    <span>Pi, servo HAT and motor boards</span>
+    <small>PDF · 7 pages · 2.3 MB</small>
+  </a>
+  <a class="tw-card" href="tower/4-outer-and-deposit-walls.pdf">
+    <img src="tower/4-outer-and-deposit-walls.jpg" alt="Cover of the Outer and Deposit Walls booklet" width="640" height="495" loading="lazy">
+    <strong>4. Outer and Deposit Walls</strong>
+    <span>The outer frame of all five levels</span>
+    <small>PDF · 10 pages · 2.8 MB</small>
+  </a>
+  <a class="tw-card" href="tower/5-inner-section-level-1.pdf">
+    <img src="tower/5-inner-section-level-1.jpg" alt="Cover of the Inner Section: Level 1 booklet" width="640" height="495" loading="lazy">
+    <strong>5. Inner Section: Level 1</strong>
+    <span>The top level, built once</span>
+    <small>PDF · 21 pages · 6.8 MB</small>
+  </a>
+  <a class="tw-card" href="tower/6-inner-section-levels-2-5.pdf">
+    <img src="tower/6-inner-section-levels-2-5.jpg" alt="Cover of the Inner Section: Levels 2–5 booklet" width="640" height="495" loading="lazy">
+    <strong>6. Inner Section: Levels 2–5</strong>
+    <span>The same section, built four times</span>
+    <small>PDF · 18 pages · 5.9 MB</small>
+  </a>
+  <a class="tw-card" href="tower/7-final-assembly.pdf">
+    <img src="tower/7-final-assembly.jpg" alt="Cover of the Final Assembly booklet" width="640" height="495" loading="lazy">
+    <strong>7. Final Assembly</strong>
+    <span>Pegboards, wiring, Shroud and bins</span>
+    <small>PDF · 17 pages · 5.8 MB</small>
+  </a>
+</div>
+
+<ul>
+  <li><strong>Servos:</strong> the Tower uses six MG90S servos, not the SG90 servos of the Ramp.</li>
+  <li><strong>Software:</strong> open Settings, then Sorter Design, choose Tower and set it to 5 levels.</li>
+  <li><strong>New booklets:</strong> this is their first version. If a step is unclear or wrong, please <a href="https://github.com/ItsN80/bbg-tcg-sorter/issues">open an issue</a>.</li>
+</ul>
+
+<hr>
+
+<h2 id="ramp-version">Ramp version</h2>
+
 ![Assembled sorter overview](media/image1.jpg)
 
-## Table of Contents
+### Table of Contents
 
 - [Printing Orientation Notes](#printing-orientation-notes)
 - [Base – Outer](#base--outer)

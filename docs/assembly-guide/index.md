@@ -28,7 +28,7 @@ Build instructions for the Bearly Board Gaming trading card sorter. There are tw
 
 <img class="tw-hero" src="tower/overview.jpg" alt="Finished Tower card sorter between two pegboards" width="900" height="900">
 
-<p>Seven illustrated booklets, one step per page. Build booklets 1 to 6 in any order, then bring everything together with booklet 7. Click a booklet to read, download or print it (US Letter, landscape).</p>
+<p>Eight illustrated booklets, one step per page. Build booklets 1 to 6 in any order, then bring everything together with booklet 7. Use the Wiring Guide, booklet 8, after step 8 of booklet 7, before the Shroud goes on. Click a booklet to read, download or print it (US Letter, landscape).</p>
 
 <div class="tw-grid">
   <a class="tw-card" href="tower/1-base.pdf">
@@ -73,10 +73,17 @@ Build instructions for the Bearly Board Gaming trading card sorter. There are tw
     <span>Pegboards, wiring, Shroud and bins</span>
     <small>PDF · 17 pages · 5.8 MB</small>
   </a>
+  <a class="tw-card" href="tower/8-wiring-guide.pdf">
+    <img src="tower/8-wiring-guide.jpg" alt="Cover of the Wiring Guide booklet" width="640" height="495" loading="lazy">
+    <strong>8. Wiring Guide</strong>
+    <span>Every wire, one step at a time</span>
+    <small>PDF · 17 pages · 3.4 MB</small>
+  </a>
 </div>
 
 <ul>
   <li><strong>Servos:</strong> the Tower uses six MG90S servos, not the SG90 servos of the Ramp.</li>
+  <li><strong>Power:</strong> one 9 V, 3 A DC supply on the servo HAT's screw terminal runs everything, including the Pi. Follow the Wiring Guide for this; it replaces the 5 V supply mentioned in booklet 7.</li>
   <li><strong>Software:</strong> open Settings, then Sorter Design, choose Tower and set it to 5 levels.</li>
   <li><strong>New booklets:</strong> this is their first version. If a step is unclear or wrong, please <a href="https://github.com/ItsN80/bbg-tcg-sorter/issues">open an issue</a>.</li>
 </ul>

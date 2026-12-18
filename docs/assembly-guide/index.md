@@ -83,7 +83,7 @@ Build instructions for the Bearly Board Gaming trading card sorter. There are tw
 
 <ul>
   <li><strong>Servos:</strong> the Tower uses six MG90S servos, not the SG90 servos of the Ramp.</li>
-  <li><strong>Power:</strong> one 9 V, 3 A DC supply on the servo HAT's screw terminal runs everything, including the Pi. Follow the Wiring Guide for this; it replaces the 5 V supply mentioned in booklet 7.</li>
+  <li><strong>Power:</strong> one 9 V, 3 A DC supply on the servo HAT's screw terminal runs everything, including the Pi. Follow the Wiring Guide, booklet 8, to connect it.</li>
   <li><strong>Software:</strong> open Settings, then Sorter Design, choose Tower and set it to 5 levels.</li>
   <li><strong>New booklets:</strong> this is their first version. If a step is unclear or wrong, please <a href="https://github.com/ItsN80/bbg-tcg-sorter/issues">open an issue</a>.</li>
 </ul>
@@ -422,7 +422,7 @@ In most cases orient the objects so they use as little supports as possible. In 
 
    ![Raspberry Pi and Servo HAT orientation](media/image67.jpg)
 
-2. **Servo Motor Connectors** — Pins 0 to Scanner Servo, Pins 1 through 9 to Flapper servos 1 through 9
+2. **Servo Motor Connectors** — Flapper servos 1 through 9 go to channels 0 through 8, and the Scanner servo goes to channel 9
 
 ## Extras
 

@@ -855,6 +855,9 @@ class _RunNow:
     def start(self):
         self.target(*self.args)
 
+    def join(self, timeout=None):
+        pass
+
 
 def test_sort_test_fills_every_bin(web):
     module, client, root = web
@@ -963,7 +966,7 @@ def _servo_calls(run):
 def test_card_servo_cycles_again_when_sensor2_stays_blocked(web):
     module, client, root = web
     _set_design(root, "tower", 3)
-    _sensor2(module, [1] * 100 + [0])  # still there after the first release, gone after the second
+    _sensor2(module, [1] * 300 + [0])  # still there after the first release, gone after the second
     ok = subprocess.CompletedProcess([], 0, stdout="", stderr="")
     with mock.patch.object(module.subprocess, "run", return_value=ok) as run, \
          mock.patch.object(module.time, "sleep"):
@@ -978,7 +981,7 @@ def test_card_servo_cycles_again_when_sensor2_stays_blocked(web):
     ]
 
     # Level 1 has nothing above it: the retry is just the card servo again.
-    _sensor2(module, [1] * 100 + [0])
+    _sensor2(module, [1] * 300 + [0])
     with mock.patch.object(module.subprocess, "run", return_value=ok) as run, \
          mock.patch.object(module.time, "sleep"):
         assert client.post("/api/servo_test/tower/deposit", json={"bin": 1}).get_json()["success"]
@@ -1188,3 +1191,117 @@ def test_empty_bins_api(web):
     assert 'full' not in client.get("/").get_data(as_text=True).split('id="binTile4"')[0].rsplit("<div", 1)[1]
     assert client.post("/api/bins/empty", json={"bin": "all"}).get_json()["success"]
     assert all(n == 0 for n in module.bin_counts.values()) and module.last_bin is None
+
+
+# --- Feeding the next card while the flappers finish the last one ---
+def _set_overlap(root, on=True):
+    path = root / "storage" / "config.json"
+    cfg = json.loads(path.read_text())
+    cfg.setdefault("feed", {})["overlap_flappers"] = on
+    path.write_text(json.dumps(cfg))
+
+
+def test_overlap_setting_is_on_until_unticked(web):
+    module, client, root = web
+    assert module.feed_overlap_enabled({}) and module.feed_overlap_enabled()
+    assert 'name="feed_overlap_flappers" checked' in client.get("/settings").get_data(as_text=True)
+    client.post("/settings", data=_settings_form(feed_overlap_flappers="on"))
+    assert module.feed_overlap_enabled()
+    client.post("/settings", data=_settings_form())
+    assert not module.feed_overlap_enabled()
+
+
+def _overlap_sort_run(module, client, root, fail_push=False):
+    """Two cards into bin 3 (level 2 left) with real background threads. The
+    push only finishes once the second feed has started, so this times out
+    unless they really overlap. Returns the events in order."""
+    import threading
+    _set_design(root, "tower", 2)
+    module.box_criteria[1] = module.games.normalize_criteria_value(module.active_game, {})
+    module.box_criteria[3] = module.games.normalize_criteria_value(module.active_game, {"type_tags": ["Instant"]})
+    events, feeds, second_feed = [], [], threading.Event()
+
+    def fake_run(cmd, **kwargs):
+        script = os.path.basename(cmd[1])
+        if script == "Feed-Card.py":
+            feeds.append(1)
+            events.append("feed")
+            if len(feeds) == 2:
+                second_feed.set()
+        elif script == "Read-Card.py":
+            events.append("read")
+            if len(feeds) == 2:
+                module.sorting_active = False
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(_BOLT) + "\n", stderr="")
+        else:
+            if cmd[2:] == ["flapper_1", "left"]:
+                assert second_feed.wait(5), "the second feed didn't start during the push"
+                if fail_push:
+                    raise subprocess.CalledProcessError(1, cmd)
+            events.append(" ".join(cmd[2:]))
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    module.sorting_active = True
+    with mock.patch.object(module.subprocess, "run", side_effect=fake_run), \
+         mock.patch.object(module.time, "sleep"):
+        module.sorting_loop()
+    return events
+
+
+def test_next_feed_overlaps_the_flappers(web):
+    module, client, root = web
+    _set_overlap(root)
+    events = _overlap_sort_run(module, client, root)
+    delivery = ["flapper_2 left", "card_servo open", "card_servo close"]
+    finish = ["flapper_1 left", "flapper_2,flapper_1 center_left"]
+    # The first card's flappers finish before the second card is read or moved,
+    # and the last card's before sorting ends.
+    assert events == ["flapper_1,flapper_2 center", "feed", "read"] + delivery + ["feed"] + finish \
+        + ["read"] + delivery + finish
+    assert module.bin_counts[3] == 2 and module.sorting_stop_reason is None
+
+
+def test_background_flapper_failure_stops_before_the_next_release(web):
+    module, client, root = web
+    _set_overlap(root)
+    events = _overlap_sort_run(module, client, root, fail_push=True)
+    assert events.count("card_servo open") == 1 and events.count("read") == 1
+    assert not module.sorting_active and module.bin_counts[3] == 1
+    assert "flapper didn't finish" in module.sorting_stop_reason
+    assert "still at the card servo" in module.sorting_stop_reason
+    module.wait_for_flappers()  # reported once, so the next run starts clean
+
+
+def test_sort_test_overlaps_and_reports_the_last_cards_flappers(web):
+    module, client, root = web
+    _set_design(root, "tower", 2)
+    _set_overlap(root)
+
+    def run(fail):
+        def fake_run(cmd, **kwargs):
+            if fail and cmd[2:] == ["flapper_2,flapper_1", "center_left"]:
+                raise subprocess.CalledProcessError(1, cmd)
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        with mock.patch.object(module.subprocess, "run", side_effect=fake_run), \
+             mock.patch.object(module.time, "sleep"), \
+             mock.patch.object(module.threading, "Thread", _RunNow):
+            client.post("/api/servo_test/tower/sort_test", json={"per_bin": 1, "bins": [3]})
+        return client.get("/api/servo_test/sort_test").get_json()
+
+    assert run(fail=False)["outcome"] == "complete"
+    status = run(fail=True)
+    assert status["outcome"] == "failed" and "flapper didn't finish" in status["error"]
+    assert module.servo_test_lock.acquire(blocking=False)
+    module.servo_test_lock.release()
+
+
+def test_card_servo_closes_as_soon_as_sensor2_clears(web):
+    module, client, root = web
+    _sensor2(module, [1] * 20 + [0])  # the card takes about 0.2 s to drop
+    waits = []
+    ok = subprocess.CompletedProcess([], 0, stdout="", stderr="")
+    with mock.patch.object(module.subprocess, "run", return_value=ok) as run, \
+         mock.patch.object(module.time, "sleep", side_effect=waits.append):
+        assert client.post("/api/servo_test/ramp/deposit", json={"bin": 4}).get_json()["success"]
+    assert _servo_calls(run).count(["card_servo", "open"]) == 1  # no retry
+    assert sum(waits) < 0.5  # not the full 2 s

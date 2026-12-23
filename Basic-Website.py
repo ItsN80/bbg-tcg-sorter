@@ -505,7 +505,7 @@ def send_shutdown_summary_email(config):
                 print("Failed to send shutdown summary email:", e)
 
 SERVO_CTRL = ["python3", os.path.join(BASE_DIR, "scripts", "servo_controller.py")]
-CARD_RELEASE_HOLD_SEC = 2  # how long the card servo stays open for a card to drop
+CARD_RELEASE_MAX_SEC = 2.0  # longest the card servo stays open; it closes as soon as sensor 2 clears
 CARD_RELEASE_ATTEMPTS = 2  # card servo cycles before a card still at sensor 2 counts as stuck
 SENSOR2_CLEAR_WAIT_SEC = 1.0  # how long sensor 2 gets to clear after each cycle
 FEED_CARD_WAITING = 3  # Feed-Card.py's exit code when sensor 2 already sees a card
@@ -528,14 +528,58 @@ def wait_for_sensor2_clear(timeout=SENSOR2_CLEAR_WAIT_SEC, poll=0.01, stable_rea
         time.sleep(poll)
     return False
 
-def deliver_card(design, selected_box):
+class FlapperMoveError(Exception):
+    """A flapper move that was finishing in the background failed."""
+
+# The flapper moves still finishing after the last delivery, when feeding
+# overlaps them. Sorting and the sort test never run together, so there's only
+# ever one set.
+flapper_finish = {"thread": None, "error": None}
+
+def feed_overlap_enabled(config=None):
+    """Whether the next feed starts while the flappers finish the last card
+    (Settings -> Feed Cycle Tuning)."""
+    return bool((config if config is not None else read_config()).get("feed", {}).get("overlap_flappers", True))
+
+def run_flapper_moves(moves):
+    for keys, action in moves:
+        subprocess.run(SERVO_CTRL + [keys, action], check=True, timeout=10)
+
+def start_flapper_moves(moves):
+    """Runs moves in the background; wait_for_flappers() collects the result."""
+    def work():
+        try:
+            run_flapper_moves(moves)
+        except Exception as e:
+            print(f"Background flapper move failed: {e}")
+            flapper_finish["error"] = str(e)
+    flapper_finish["error"] = None
+    flapper_finish["thread"] = threading.Thread(target=work, daemon=True)
+    flapper_finish["thread"].start()
+
+def wait_for_flappers():
+    """Waits for the last delivery's background moves, if any. Raises
+    FlapperMoveError (once) if one failed."""
+    thread, flapper_finish["thread"] = flapper_finish["thread"], None
+    if thread is not None:
+        thread.join()  # each move has its own timeout, so this ends
+    error, flapper_finish["error"] = flapper_finish["error"], None
+    if error:
+        raise FlapperMoveError(f"A flapper didn't finish its move after the last card: {error}")
+
+def deliver_card(design, selected_box, overlap=False):
     """Sends the card waiting at the card servo into selected_box: moves that
-    bin's flapper (none for the catch-all), opens the card servo, waits, and
-    closes it again. If sensor 2 still sees the card, the card servo cycles
+    bin's flapper (none for the catch-all), opens the card servo, waits for
+    sensor 2 to clear (up to CARD_RELEASE_MAX_SEC), and closes it again. If sensor 2 still sees the card, the card servo cycles
     once more. Once the card has left, a tower tips the level above the same
     way to push the card through. Then the flappers go back (ramp: close,
     tower: re-center), and CardStuckError is raised if the card never left
-    (the level above never moved)."""
+    (the level above never moved).
+
+    With overlap, it returns once the card has left and the card servo is
+    closed; the push and return finish in the background so the next feed can
+    start. The next delivery waits for them before it moves anything."""
+    wait_for_flappers()
     route = sorter_design.route(design, selected_box)
     if route:
         subprocess.run(SERVO_CTRL + [route.flapper, route.action], check=True, timeout=10)
@@ -543,17 +587,22 @@ def deliver_card(design, selected_box):
     released = False
     for attempt in range(1, CARD_RELEASE_ATTEMPTS + 1):
         subprocess.run(SERVO_CTRL + ["card_servo", "open"], check=True, timeout=10)
-        time.sleep(CARD_RELEASE_HOLD_SEC)
+        wait_for_sensor2_clear(CARD_RELEASE_MAX_SEC)
         subprocess.run(SERVO_CTRL + ["card_servo", "close"], check=True, timeout=10)
         if wait_for_sensor2_clear():
             released = True
             break
         print(f"Sensor 2 still blocked after card release {attempt}/{CARD_RELEASE_ATTEMPTS} (bin {selected_box}).")
+    finish = []
     if released and route and route.push_flapper:
-        subprocess.run(SERVO_CTRL + [route.push_flapper, route.action], check=True, timeout=10)
+        finish.append((route.push_flapper, route.action))
         moved.append(route.push_flapper)
     if moved:
-        subprocess.run(SERVO_CTRL + [",".join(moved), route.return_action], check=True, timeout=10)
+        finish.append((",".join(moved), route.return_action))
+    if overlap and released and finish:
+        start_flapper_moves(finish)
+    else:
+        run_flapper_moves(finish)
     if not released:
         raise CardStuckError(f"The card for bin {selected_box} didn't leave the card servo: sensor 2 was "
                              f"still blocked after {CARD_RELEASE_ATTEMPTS} releases.")
@@ -597,6 +646,13 @@ def catch_all_full_reason(catch_all):
     return (f"Sorting stopped with a card still at the card servo, because the catch-all (bin {catch_all}) "
             "is full. Empty it, then press Release Card on the calibration page to drop the card there.")
 
+def refresh_do_credits():
+    global do_credits
+    balance = fetch_do_balance()
+    if balance is not None:
+        with stats_lock:
+            do_credits = balance
+
 def sorting_loop():
     global move_count, monthly_move_count, sorting_active, sorting_thread, csv_enabled, card_identified_url, failed_read_count, do_credits
     global card_identified_name, card_identified_set, card_identified_collector_number, bin_counts, last_bin
@@ -621,12 +677,10 @@ def sorting_loop():
             return
     _is_do = _live_config.get("recognition_provider") == "do_serverless"
     if _is_do:
-        _bal = fetch_do_balance()
-        if _bal is not None:
-            with stats_lock:
-                do_credits = _bal
+        refresh_do_credits()
     while sorting_active:
         selected_box = None
+        _overlap = False
         try:
             # Feed a new card.
             feed_result = subprocess.run(["python3", os.path.join(BASE_DIR, "scripts", "Feed-Card.py")], capture_output=True, text=True, timeout=90)
@@ -645,6 +699,9 @@ def sorting_loop():
                 sorting_stop_reason = "Sorting stopped: the card feed failed twice. Out of cards, or a jam?"
                 sorting_active = False
                 break
+
+            # The last card's flappers must be done before this one goes anywhere.
+            wait_for_flappers()
 
             if not sorting_active:
                 # Stop was requested while this card was being physically fed. It's
@@ -796,7 +853,8 @@ def sorting_loop():
                     break
 
             # Process the card.
-            deliver_card(_design, selected_box)
+            _overlap = feed_overlap_enabled()
+            deliver_card(_design, selected_box, overlap=_overlap)
             
             # Update the scanned image.
             update_images(card)
@@ -805,6 +863,13 @@ def sorting_loop():
             # Not counted: the card is still in the machine, not in a bin.
             print(f"{e} Stopping sorting.")
             sorting_stop_reason = f"Sorting stopped: {e} Clear it, then start again."
+            sorting_active = False
+            break
+        except FlapperMoveError as e:
+            # Found before this card was released, so it isn't counted either.
+            print(f"{e} Stopping sorting.")
+            sorting_stop_reason = (f"Sorting stopped: {e} The next card is still at the card servo; "
+                                   "check the flappers and clear it, then start again.")
             sorting_active = False
             break
         except subprocess.TimeoutExpired as e:
@@ -825,12 +890,20 @@ def sorting_loop():
                 last_bin = selected_box
         save_move_count(move_count)
         save_monthly_move_count(monthly_move_count)
+        if _overlap:
+            # Straight on to the next feed.
+            if _is_do:
+                threading.Thread(target=refresh_do_credits, daemon=True).start()
+            continue
         if _is_do:
-            _bal = fetch_do_balance()
-            if _bal is not None:
-                with stats_lock:
-                    do_credits = _bal
+            refresh_do_credits()
         time.sleep(0.5)
+
+    # Not idle until the last card's flappers are done.
+    try:
+        wait_for_flappers()
+    except FlapperMoveError as e:
+        sorting_stop_reason = f"{sorting_stop_reason or 'Sorting stopped.'} {e}"
 
 def sorting_state():
     """"running", "paused" (waiting for a full bin to be emptied), "stopping"
@@ -1451,6 +1524,7 @@ def settings():
                 except ValueError:
                     error = "Feed Cycle Max Attempts must be a whole number of 1 or more (example: 3)."
                     return render_settings(config, error)
+            config["feed"]["overlap_flappers"] = bool(request.form.get("feed_overlap_flappers"))
             config["feed"]["debug_logging"] = True if request.form.get("feed_debug_logging") else False
             if "sorter_design" in request.form:
                 current_design = read_design(config)
@@ -1959,7 +2033,7 @@ def api_servo_test_rest(design_name):
 
 @app.route("/api/servo_test/release", methods=["POST"])
 def api_servo_test_release():
-    """Opens the card servo, waits, and closes it again, as the sorting loop does."""
+    """Opens the card servo until sensor 2 clears, then closes it, as the sorting loop does."""
     refusal = servo_test_refusal()
     if refusal:
         return refusal
@@ -1967,7 +2041,7 @@ def api_servo_test_release():
         return jsonify({"success": False, "error": "Servos are busy, try again."}), 409
     try:
         run_servo("card_servo", "open")
-        time.sleep(CARD_RELEASE_HOLD_SEC)
+        wait_for_sensor2_clear(CARD_RELEASE_MAX_SEC)
         run_servo("card_servo", "close")
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
         return servo_test_failure(e)
@@ -2098,10 +2172,15 @@ def run_sort_test(design_name, design, per_bin, bins):
                 break
             where = sorter_design.bin_label(design, target)
             update(step=f"Depositing into bin {target}" + (f" · {where}" if where else ""))
-            deliver_card(design, target)
+            overlap = feed_overlap_enabled()  # as sorting does
+            deliver_card(design, target, overlap=overlap)
             counts[target] += 1
             update(counts=dict(counts), cards=sum(counts.values()), current_bin=None)
-            time.sleep(0.5)
+            if not overlap:
+                time.sleep(0.5)
+        wait_for_flappers()  # the last card's
+    except FlapperMoveError as e:
+        outcome, error = "failed", f"{error} {e}" if error else str(e)
     except CardStuckError as e:  # not counted: the card didn't reach the bin
         outcome, error = "failed", str(e)
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:

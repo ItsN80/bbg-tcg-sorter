@@ -70,7 +70,8 @@
         "close_degrees": 160
     },
     "feed": {
-        "motor2_extra_feed_sec": 1.2
+        "motor2_extra_feed_sec": 1.2,
+        "overlap_flappers": true
     },
     "system_name": "My Card Sorter",
     "smtp": {

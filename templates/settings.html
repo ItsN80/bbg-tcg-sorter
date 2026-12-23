@@ -531,6 +531,11 @@
                     Number of attempts per feed cycle round. A single feed cycle runs up to two rounds of this many attempts each (a recovery sequence runs between rounds), so the total attempts before giving up is double this value.
                 </p>
 
+                <label><input type="checkbox" name="feed_overlap_flappers" {% if config.get('feed', {}).get('overlap_flappers', True) %}checked{% endif %}> Feed the Next Card While the Flappers Finish</label>
+                <p style="margin-top:8px; opacity:0.8;">
+                    Starts the next feed as soon as the card has left and the card servo has closed, instead of waiting for the flappers to push and return. Saves up to about 3 seconds per card. The next card is never released until the flappers are done. Also applies to the Sort Test, and can be changed while sorting. The feed motors and flapper servos run at the same time, so turn it off if you see missed steps or weak flapper moves.
+                </p>
+
                 <label><input type="checkbox" name="feed_debug_logging" {% if config.get('feed', {}).get('debug_logging') %}checked{% endif %}> Enable Feed Cycle Debug Logging</label>
                 <p style="margin-top:8px; opacity:0.8;">
                     Logs each phase's start/stop, duration, and live Sensor 1 / Sensor 2 values to a file for diagnosing jams and timing issues. Adds a small amount of disk I/O per feed, so leave off unless actively debugging.

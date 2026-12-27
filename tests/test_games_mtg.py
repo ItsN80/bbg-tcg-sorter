@@ -227,3 +227,18 @@ def test_validate_rejects_type_mistakes():
         d = copy.deepcopy(good)
         mutate(d)
         assert games.validate_game(d), d
+
+
+def test_two_part_cards_sort_by_their_front_type():
+    def first_bin(type_line, *bins):
+        card = {"name": "X", "type": type_line, "color_identity": ["U"], "cmc": 3.0, "set_symbol": "sos"}
+        return next((tags for tags in bins if games.matches_criteria(
+            MTG, card, games.normalize_criteria_value(MTG, {"type_tags": tags}))), None)
+
+    bins = (["Instant"], ["Sorcery"], ["Enchantment"], ["Legendary", "Creature"], ["Land"], ["Creature"])
+    assert first_bin("Creature — Bird Wizard // Instant", *bins) == ["Creature"]  # Encouraging Aviator // Jump
+    assert first_bin("Creature — Giant // Instant — Adventure", *bins) == ["Creature"]
+    assert first_bin("Creature — Human Werewolf // Creature — Werewolf", *bins) == ["Creature"]
+    assert first_bin("Instant // Land", *bins) == ["Instant"]
+    assert first_bin("Creature — Elf // Legendary Creature — Elf", *bins) == ["Creature"]
+    assert first_bin("Instant", *bins) == ["Instant"]

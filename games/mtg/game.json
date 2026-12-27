@@ -47,6 +47,7 @@
             "kind": "multi",
             "field": "type",
             "match": "all_substr",
+            "front_only": true,
             "legacy_key": "type",
             "columns": 2,
             "options": ["Legendary", "Snow", "Token", "Basic", "Artifact", "Enchantment", "Creature", "Instant", "Sorcery", "Land", "Planeswalker", "Battle"]

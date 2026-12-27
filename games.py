@@ -35,6 +35,7 @@ A filter:
    "options": ["Legendary", {"value": "1", "label": "Red", "swatch": "#F09595"}, ...],
    "columns": 2,                # optional: checkbox grid columns
    "maxlength": 3,              # optional: text input max length
+   "front_only": true,          # all_substr only: ignore the card value after " // " (other face / half)
    "empty_token": "C",          # exact_set only: option meaning "card has no values"
    "empty_is_zero": false,      # number_equals only: card with no value != 0 (default true, as MTG)
    "legacy_key": "type",        # optional: older bin-info key to migrate from
@@ -518,7 +519,11 @@ def _match_filter(flt, crit_value, card):
         except (TypeError, ValueError):
             return False
     if match == "all_substr":
-        haystack = " ".join(_as_list(card_value)).lower()
+        values = _as_list(card_value)
+        if flt.get("front_only"):
+            # "Creature — Bird Wizard // Instant" sorts as the creature it is.
+            values = [v.split(" // ")[0] for v in values]
+        haystack = " ".join(values).lower()
         return all(v.lower() in haystack for v in crit_value)
     if match == "any_of":
         card_values = {v.lower() for v in _as_list(card_value)}

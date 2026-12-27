@@ -88,6 +88,7 @@ the ramp, or the last bin on a tower.
 | `options` | multi only | Non-empty list of checkboxes; see below. |
 | `columns` | no | Columns in the checkbox grid. |
 | `maxlength` | no | Max length for a text input. |
+| `front_only` | no | `all_substr` only: ignore everything after ` // ` in the card value (default `false`). MTG sets `true` so "Creature // Instant" cards sort as creatures. |
 | `empty_token` | no | `exact_set` only: the option value meaning "card has no values" (for example `"C"` for colourless). |
 | `empty_is_zero` | no | `number_equals` only: whether a card with no value counts as 0 (default `true`). FaB sets `false` so heroes and equipment don't match "cost 0". |
 | `legacy_key` | no | An older saved key to migrate values from. |

@@ -1305,3 +1305,32 @@ def test_card_servo_closes_as_soon_as_sensor2_clears(web):
         assert client.post("/api/servo_test/ramp/deposit", json={"bin": 4}).get_json()["success"]
     assert _servo_calls(run).count(["card_servo", "open"]) == 1  # no retry
     assert sum(waits) < 0.5  # not the full 2 s
+
+
+# --- CPU and RAM usage on the main page ---
+def test_system_usage_shows_and_turns_off(web):
+    module, client, root = web
+    usage = client.get("/get_move_count").get_json()["system_usage"]
+    assert usage["cpu"] is None  # needs two readings
+    assert 0 < usage["ram"] <= 100 and usage["ram_used_gb"] <= usage["ram_total_gb"]
+    assert 'id="systemUsage">' in client.get("/").get_data(as_text=True)
+    assert 'name="show_system_usage" checked' in client.get("/settings").get_data(as_text=True)
+
+    client.post("/settings", data=_settings_form())  # unticked
+    assert client.get("/get_move_count").get_json()["system_usage"] is None
+    assert 'id="systemUsage" hidden' in client.get("/").get_data(as_text=True)
+    client.post("/settings", data=_settings_form(show_system_usage="on"))
+    assert client.get("/get_move_count").get_json()["system_usage"] is not None
+
+
+def test_cpu_percent_is_measured_between_readings(web):
+    module, client, root = web
+    stat = lambda busy, idle: mock.mock_open(read_data=f"cpu  {busy} 0 0 {idle} 0 0 0 0 0 0\n")
+    def reading(at, busy, idle):
+        with mock.patch.object(module.time, "monotonic", return_value=at), \
+             mock.patch("builtins.open", stat(busy, idle)):
+            return module.read_cpu_percent()
+    assert reading(100, 1000, 1000) is None
+    assert reading(102, 1030, 1070) == 30
+    assert reading(102.5, 9999, 1070) == 30  # too soon: the last value again
+    assert reading(200, 5000, 5000) is None  # nobody looked for a while: start over

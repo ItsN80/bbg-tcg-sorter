@@ -39,6 +39,22 @@
             flex-wrap: wrap;
             gap: 12px;
         }
+        /* CPU / RAM reading (Settings -> General turns it off) */
+        .system-usage {
+            display: flex;
+            gap: 18px;
+            font-size: 0.85rem;
+            font-weight: 600;
+            color: var(--muted);
+            white-space: nowrap;
+        }
+        .system-usage[hidden] { display: none; }
+        .system-usage b {
+            display: inline-block;
+            min-width: 2.6em;  /* so 9% -> 10% doesn't shift the bar */
+            color: var(--ink);
+        }
+        .system-usage .high b { color: var(--danger); }
         .switcher-group {
             display: flex;
             gap: 8px;
@@ -771,6 +787,10 @@
                 {% endfor %}
                 <a href="{{ url_for('settings') }}#games" class="pill game-pill-add" id="gamePillAdd" title="Upload a game pack">+ Add game</a>
             </div>
+            <div class="system-usage" id="systemUsage"{% if not show_system_usage %} hidden{% endif %}>
+                <span id="cpuUsage" title="CPU use across all cores">CPU <b>--</b></span>
+                <span id="ramUsage">RAM <b>--</b></span>
+            </div>
             <div class="switcher-group" id="tabSwitcher">
                 <button type="button" class="pill tab-pill active" data-tab="live">Live Sorting</button>
                 <button type="button" class="pill tab-pill" data-tab="bins">Bin Setup</button>
@@ -963,6 +983,19 @@
             shownMoves = moves;
         }
 
+        // CPU / RAM in the top bar; usage is null while it's turned off.
+        function showSystemUsage(usage) {
+            document.getElementById("systemUsage").hidden = !usage;
+            if (!usage) return;
+            [["cpuUsage", usage.cpu], ["ramUsage", usage.ram]].forEach(function ([id, percent]) {
+                const el = document.getElementById(id);
+                el.querySelector("b").textContent = percent === null ? "--" : percent + "%";
+                el.classList.toggle("high", percent >= 90);
+            });
+            document.getElementById("ramUsage").title =
+                usage.ram_used_gb + " of " + usage.ram_total_gb + " GB in use";
+        }
+
         function updateCounts() {
             if (paused) return;
 
@@ -970,6 +1003,7 @@
                 .then(response => response.json())
                 .then(data => {
                     setSortingState(data.sorting_state);
+                    showSystemUsage(data.system_usage);
                     const stopReason = document.getElementById("stopReason");
                     stopReason.textContent = data.stop_reason || "";
                     stopReason.hidden = !data.stop_reason;

@@ -905,6 +905,46 @@ def sorting_loop():
     except FlapperMoveError as e:
         sorting_stop_reason = f"{sorting_stop_reason or 'Sorting stopped.'} {e}"
 
+def show_system_usage(config=None):
+    """Whether the main page shows CPU and RAM usage (Settings -> General)."""
+    return bool((config if config is not None else read_config()).get("show_system_usage", True))
+
+# CPU usage is measured between two readings, shared by every open page.
+CPU_SAMPLE_SEC = 1.5   # shortest gap between readings
+CPU_STALE_SEC = 15     # after a longer gap, start over rather than average it all
+cpu_sample = {"at": None, "busy": 0, "total": 0, "percent": None}
+cpu_sample_lock = threading.Lock()
+
+def read_cpu_percent():
+    """CPU use across all cores, 0-100; None until there are two readings."""
+    with cpu_sample_lock:
+        now = time.monotonic()
+        gap = None if cpu_sample["at"] is None else now - cpu_sample["at"]
+        if gap is not None and gap < CPU_SAMPLE_SEC:
+            return cpu_sample["percent"]
+        with open("/proc/stat") as f:
+            ticks = [int(n) for n in f.readline().split()[1:9]]  # user ... steal
+        total = sum(ticks)
+        busy = total - ticks[3] - ticks[4]  # less idle and iowait
+        percent = None
+        if gap is not None and gap <= CPU_STALE_SEC and total > cpu_sample["total"]:
+            percent = 100 * (busy - cpu_sample["busy"]) / (total - cpu_sample["total"])
+            percent = round(max(0, min(100, percent)))
+        cpu_sample.update(at=now, busy=busy, total=total, percent=percent)
+        return percent
+
+def read_system_usage():
+    """{"cpu", "ram"} in percent plus RAM in GB, or None if it can't be read."""
+    try:
+        with open("/proc/meminfo") as f:
+            mem = {line.split(":")[0]: int(line.split()[1]) for line in f}
+        total, used = mem["MemTotal"], mem["MemTotal"] - mem["MemAvailable"]
+        return {"cpu": read_cpu_percent(), "ram": round(100 * used / total),
+                "ram_used_gb": round(used / 1048576, 1), "ram_total_gb": round(total / 1048576, 1)}
+    except (OSError, ValueError, KeyError, IndexError) as e:
+        print(f"Couldn't read CPU/RAM usage: {e}")
+        return None
+
 def sorting_state():
     """"running", "paused" (waiting for a full bin to be emptied), "stopping"
     (Stop was pressed and the last card is still being released) or "idle"."""
@@ -1080,6 +1120,7 @@ def index():
                 if sort_test_running() else None),
         stop_reason=sorting_stop_reason if _sorting_state == "idle" else None,
         bin_capacity=read_bin_capacity(_live_config),
+        show_system_usage=show_system_usage(_live_config),
         form_field_name=games.form_field_name,
         moves=_moves,
         monthly_moves=_monthly,
@@ -1122,6 +1163,7 @@ def get_move_count_route():
     except OSError:
         _scanned_version = 0
     _state = sorting_state()
+    _live_config = read_config()
     return jsonify({
         "moves": _moves,
         "monthly_moves": _monthly,
@@ -1138,7 +1180,8 @@ def get_move_count_route():
         "sorting_state": _state,
         "stop_reason": sorting_stop_reason if _state == "idle" else None,
         "bin_full": bin_full if _state == "paused" else None,
-        "bin_capacity": read_bin_capacity(),
+        "bin_capacity": read_bin_capacity(_live_config),
+        "system_usage": read_system_usage() if show_system_usage(_live_config) else None,
     })
 
 @app.route("/api/bins/empty", methods=["POST"])
@@ -1431,6 +1474,7 @@ def settings():
             config.setdefault("ollama", {})
             config.setdefault("recognition_provider", "aws")
             config["system_name"] = request.form.get("system_name", "")
+            config["show_system_usage"] = bool(request.form.get("show_system_usage"))
             config["aws"]["access_key_id"] = request.form.get("aws_access_key_id", "")
             config["aws"]["secret_access_key"] = request.form.get("aws_secret_access_key", "")
             config["aws"]["region_name"] = request.form.get("aws_region_name", "")

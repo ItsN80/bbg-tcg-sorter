@@ -313,6 +313,7 @@
             <div class="accordion-body">
                 <label for="system_name">System Name:</label>
                 <input type="text" id="system_name" name="system_name" value="{{ config.system_name or '' }}">
+                <label><input type="checkbox" name="show_system_usage" {% if config.get('show_system_usage', True) %}checked{% endif %}> Show CPU and RAM Usage at the Top of Live Sorting</label>
             </div>
         </details>
 

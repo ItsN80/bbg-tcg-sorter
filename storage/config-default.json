@@ -74,6 +74,7 @@
         "overlap_flappers": true
     },
     "system_name": "My Card Sorter",
+    "show_system_usage": true,
     "smtp": {
         "server": "",
         "port": 587,

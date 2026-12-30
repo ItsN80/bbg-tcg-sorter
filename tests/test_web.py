@@ -1334,3 +1334,70 @@ def test_cpu_percent_is_measured_between_readings(web):
     assert reading(102, 1030, 1070) == 30
     assert reading(102.5, 9999, 1070) == 30  # too soon: the last value again
     assert reading(200, 5000, 5000) is None  # nobody looked for a while: start over
+
+
+# --- Bin profiles ---
+def _profile(client, action, name, game="mtg", **extra):
+    return client.post(f"/api/bin_profiles/{action}", json=dict(extra, name=name, game_id=game))
+
+
+def _set_bin_type(client, num, *types):
+    data = {"bin_index": num, "game_id": "mtg"}
+    data.update({f"f_type_tags__{t}_{num}": "1" for t in types})
+    return client.post("/update_bin_criteria", data=data).get_json()
+
+
+def test_bin_profiles_save_load_and_delete(web):
+    module, client, root = web
+    _set_bin_type(client, 1, "Instant")
+    r = _profile(client, "save", "  Type   Sort ").get_json()
+    assert r["profiles"] == {"names": ["Type Sort"], "active": "Type Sort", "modified": False, "unsaved": False}
+
+    # Editing a bin doesn't touch the profile until it's saved.
+    assert _set_bin_type(client, 1, "Land")["profiles"]["modified"]
+    assert _profile(client, "save", "Color Sort").get_json()["profiles"]["names"] == ["Color Sort", "Type Sort"]
+    assert _profile(client, "load", "Type Sort").get_json()["success"]
+    assert module.box_criteria[1]["type_tags"] == ["Instant"]
+    assert module.read_bin_info(module.active_game)[1]["type_tags"] == ["Instant"]  # survives a restart
+    assert '"active": "Type Sort"' in client.get("/").get_data(as_text=True)
+
+    # Replacing a profile, or losing unsaved changes, has to be confirmed.
+    _set_bin_type(client, 1, "Battle")
+    r = _profile(client, "load", "Color Sort")
+    assert r.status_code == 409 and r.get_json()["confirm"] and module.box_criteria[1]["type_tags"] == ["Battle"]
+    r = _profile(client, "save", "color sort")
+    assert r.status_code == 409 and r.get_json()["confirm"]
+    assert _profile(client, "save", "color sort", overwrite=True).get_json()["profiles"]["active"] == "Color Sort"
+    _set_bin_type(client, 1, "Snow")
+    assert _profile(client, "load", "Color Sort", discard=True).get_json()["success"]
+    assert module.box_criteria[1]["type_tags"] == ["Battle"]
+
+    # Deleting leaves the live setup alone.
+    status = _profile(client, "delete", "Color Sort").get_json()["profiles"]
+    assert status["names"] == ["Type Sort"] and status["active"] is None and status["unsaved"]
+    assert module.box_criteria[1]["type_tags"] == ["Battle"]
+
+
+def test_bin_profiles_are_per_game_and_refuse_bad_requests(web):
+    module, client, root = web
+    _profile(client, "save", "Type Sort")
+    assert _profile(client, "save", " ").status_code == 400
+    assert _profile(client, "save", "x" * 41).status_code == 400
+    assert _profile(client, "load", "Nope").status_code == 404
+    assert _profile(client, "rename", "Type Sort").status_code == 404
+    module.sorting_active = True
+    assert _profile(client, "load", "Type Sort").status_code == 409
+    module.sorting_active = False
+
+    client.post("/set_game", data={"game_id": "fab"})
+    assert _profile(client, "load", "Type Sort").status_code == 409  # a page still showing MTG
+    assert _profile(client, "load", "Type Sort", game="fab").status_code == 404
+    assert _profile(client, "save", "Pitch Sort", game="fab").get_json()["profiles"]["names"] == ["Pitch Sort"]
+    client.post("/set_game", data={"game_id": "mtg"})
+    assert module.bin_profile_status(module.active_game, module.box_criteria)["names"] == ["Type Sort"]
+
+    # A damaged file is never overwritten.
+    path = root / "storage" / "bin-profiles-mtg.json"
+    path.write_text("{oops")
+    assert _profile(client, "save", "New").status_code == 500 and path.read_text() == "{oops"
+    assert client.get("/").status_code == 200

@@ -516,6 +516,26 @@
         .btn-reset {
             color: var(--danger);
         }
+        .bin-profiles {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            flex-wrap: wrap;
+        }
+        .bin-profiles label { font-size: 0.85rem; font-weight: 600; color: var(--ink); }
+        .bin-profiles select {
+            width: 200px;
+            flex: none;
+            padding: 6px 8px;
+            border: 1px solid var(--input-border);
+            border-radius: 6px;
+            background: var(--input-bg);
+            color: var(--text);
+            font: inherit;
+            font-size: 0.85rem;
+        }
+        .bin-profiles [hidden] { display: none; }
+        .bin-profile-changed { font-size: 0.8rem; font-weight: 600; color: var(--warn-ink); }
         .bin-save-status {
             font-size: 0.8rem;
             color: var(--muted);
@@ -913,6 +933,15 @@
 
             <div class="panel" id="panel-bins">
                 <div class="bin-setup-actions">
+                    <div class="bin-profiles">
+                        <label for="binProfile">Profile</label>
+                        <select id="binProfile"></select>
+                        <span class="bin-profile-changed" id="binProfileChanged" hidden>Changed</span>
+                        <button type="button" class="btn btn-tertiary" id="binProfileSave" hidden>Save Changes</button>
+                        <button type="button" class="btn btn-tertiary" id="binProfileUndo" hidden>Undo Changes</button>
+                        <button type="button" class="btn btn-tertiary" id="binProfileSaveAs">Save As&hellip;</button>
+                        <button type="button" class="btn btn-tertiary btn-reset" id="binProfileDelete" hidden>Delete</button>
+                    </div>
                     <p class="bin-setup-hint">Customize each card box below — changes save automatically.
                         Sorter: {{ design_summary }} (<a href="{{ url_for('settings') }}#design">change</a>). Cards no bin matches, and failed reads, go to the catch-all bin.</p>
                     <span class="bin-save-status" id="binSaveStatus">All changes saved</span>
@@ -959,6 +988,12 @@
             document.getElementById("runStatusText").textContent = RUN_LABELS[state];
             document.getElementById("startBtn").disabled = state !== "idle";
             document.getElementById("stopBtn").disabled = state !== "running" && state !== "paused";
+            // Loading a profile mid-run would mix two layouts in the bins.
+            ["binProfile", "binProfileUndo"].forEach(function (id) {
+                const el = document.getElementById(id);
+                el.disabled = state !== "idle";
+                el.title = state !== "idle" ? "Stop sorting before loading a bin profile" : "";
+            });
             document.querySelectorAll("#gameSwitcher .game-pill:not(.active)").forEach(function (pill) {
                 pill.disabled = state !== "idle";
                 pill.title = state !== "idle" ? "Stop sorting before switching games" : "";
@@ -1243,7 +1278,8 @@
                 }
             });
             setSaveStatus("Saving…");
-            fetch("/update_bin_criteria", { method: "POST", body: data })
+            binsUnsaved.add(binIndex);
+            const request = fetch("/update_bin_criteria", { method: "POST", body: data })
                 .then(function (response) {
                     if (response.status === 409) {
                         // Active game changed in another tab; this page's fields are stale.
@@ -1255,15 +1291,105 @@
                 })
                 .then(function (result) {
                     if (!result.success) throw new Error("save failed");
+                    binsUnsaved.delete(binIndex);
                     setSaveStatus("All changes saved");
                     updateBinSummary(binIndex, result.summary);
+                    showProfiles(result.profiles);
                 })
                 .catch(function (err) {
                     if (err === null) return;
                     setSaveStatus("Failed to save — retrying", true);
                     setTimeout(function () { saveBin(binIndex); }, 2000);
                 });
+            binSaveRequests.add(request);
+            request.finally(function () { binSaveRequests.delete(request); });
         }
+
+        // Every edit has to reach the server before a profile is saved or loaded.
+        const binSaveRequests = new Set();
+        const binsUnsaved = new Set();
+        async function finishBinSaves() {
+            flushAllBinSaves();
+            while (binSaveRequests.size) await Promise.all(Array.from(binSaveRequests));
+            if (binsUnsaved.size) throw new Error("the last bin changes haven't been saved yet");
+        }
+
+        // Bin profiles: named copies of the whole setup for this game.
+        const profileSelect = document.getElementById("binProfile");
+        let profiles = {{ bin_profiles | tojson }};
+        function showProfiles(status) {
+            profiles = status;
+            profileSelect.replaceChildren();
+            if (!status.active) {
+                const none = new Option(status.names.length ? "Choose a profile" : "No saved profiles", "", true, true);
+                none.disabled = true;
+                profileSelect.add(none);
+            }
+            status.names.forEach(n => profileSelect.add(new Option(n, n, false, n === status.active)));
+            document.getElementById("binProfileChanged").hidden = !status.modified;
+            document.getElementById("binProfileSave").hidden = !status.modified;
+            document.getElementById("binProfileUndo").hidden = !status.modified;
+            document.getElementById("binProfileDelete").hidden = !status.active;
+        }
+        // Posts the action; if the server wants confirmation, asks and sends it
+        // again with confirmFlag set. Resolves to true once it's done.
+        async function profileAction(action, body, confirmFlag, question) {
+            try {
+                await finishBinSaves();
+                const response = await fetch("/api/bin_profiles/" + action, {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify(Object.assign({ game_id: {{ game.id | tojson }} }, body)),
+                });
+                const result = await response.json();
+                if (result.confirm && confirmFlag && !body[confirmFlag]) {
+                    if (!confirm(result.error + " " + question)) return false;
+                    return profileAction(action, Object.assign({}, body, { [confirmFlag]: true }));
+                }
+                if (!result.success) throw new Error(result.error || "HTTP " + response.status);
+                showProfiles(result.profiles);
+                return true;
+            } catch (e) {
+                alert("Couldn't " + action + " the profile: " + e.message);
+                return false;
+            }
+        }
+        async function loadProfile(body, question) {
+            if (await profileAction("load", body, "discard", question)) {
+                window.location.href = "/?tab=bins";  // redraws every bin's fields
+            } else {
+                showProfiles(profiles);  // back to the profile still in use
+            }
+        }
+        profileSelect.addEventListener("change", function () {
+            loadProfile({ name: this.value }, 'Load "' + this.value + '" and lose them?');
+        });
+        document.getElementById("binProfileUndo").addEventListener("click", function () {
+            if (confirm('Go back to "' + profiles.active + '" as it was last saved? Changes since then are lost.')) {
+                loadProfile({ name: profiles.active, discard: true });
+            }
+        });
+        document.getElementById("binProfileSave").addEventListener("click", async function () {
+            if (await profileAction("save", { name: profiles.active, overwrite: true })) setSaveStatus("Profile saved");
+        });
+        document.getElementById("binProfileSaveAs").addEventListener("click", async function () {
+            const name = (prompt("Save the current bin setup as (for example Type Sort):") || "").trim();
+            if (!name) return;
+            if (name.length > {{ bin_profile_name_max }}) {
+                alert("Use a name of up to {{ bin_profile_name_max }} characters.");
+                return;
+            }
+            if (await profileAction("save", { name: name }, "overwrite", "Replace it with the current bin setup?")) {
+                setSaveStatus("Profile saved");
+            }
+        });
+        document.getElementById("binProfileDelete").addEventListener("click", function () {
+            if (confirm('Delete the profile "' + profiles.active + '"? Your current bin setup stays as it is.')) {
+                profileAction("delete", { name: profiles.active });
+            }
+        });
+        showProfiles(profiles);
+        setSortingState({{ sorting_state | tojson }});
 
         function scheduleBinSave(binIndex) {
             setSaveStatus("Saving…");

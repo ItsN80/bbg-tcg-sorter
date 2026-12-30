@@ -233,7 +233,8 @@ Then go to **Settings** and configure:
 - **Updating via the UI requires a clean git checkout.** The Settings page's
   "Update Program" button runs `git pull` and restarts the service automatically. If
   you've hand-edited tracked files on the Pi, the pull can fail — commit or discard
-  those changes first. `storage/config.json`, the `storage/bin-info-*.json` bin setups and uploaded
+  those changes first. `storage/config.json`, the `storage/bin-info-*.json` bin setups, the
+  `storage/bin-profiles-*.json` saved bin profiles and uploaded
   game packs in `storage/games/` are gitignored and untouched by updates.
 - **License is AGPLv3.** If you modify and distribute this (including running a
   modified version as a network service others use), the license requires making your

@@ -333,6 +333,50 @@ def write_bin_info(game, criteria):
         print("Error writing bin info file:", e)
         return False
 
+# Bin profiles: named copies of a game's whole bin setup, saved and loaded on
+# Bin Setup. storage/bin-profiles-<game>.json holds {"active": name or None,
+# "profiles": {name: {bin: criteria}}}. Sorting always uses the live setup
+# (bin-info); a profile only changes when it's saved.
+BIN_PROFILE_NAME_MAX = 40
+
+def bin_profiles_path(game_id):
+    return os.path.join(BASE_DIR, "storage", f"bin-profiles-{game_id}.json")
+
+def read_bin_profiles(game):
+    """Raises ValueError/OSError if the file is there but can't be read, so
+    callers never overwrite saved profiles they couldn't load."""
+    try:
+        with open(bin_profiles_path(game["id"]), "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return {"active": None, "profiles": {}}
+    if not isinstance(data, dict) or not isinstance(data.get("profiles"), dict):
+        raise ValueError("unexpected bin profiles format")
+    active = data.get("active")
+    return {"active": active if active in data["profiles"] else None, "profiles": data["profiles"]}
+
+def write_bin_profiles(game, data):
+    path = bin_profiles_path(game["id"])
+    with open(path + ".tmp", "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=4)
+    os.replace(path + ".tmp", path)  # never leaves a half-written file
+
+def bin_profile_status(game, criteria, data=None):
+    """What Bin Setup shows: the profile names, the one last loaded or saved,
+    whether the live setup differs from it ("modified"), and whether it
+    differs from every profile ("unsaved": loading another would lose it)."""
+    if data is None:
+        try:
+            data = read_bin_profiles(game)
+        except (OSError, ValueError) as e:
+            print(f"Error reading bin profiles for {game['id']}: {e}")
+            data = {"active": None, "profiles": {}}
+    live = games.normalize_box_criteria(game, criteria)
+    same = {name for name, bins in data["profiles"].items()
+            if games.normalize_box_criteria(game, bins) == live}
+    return {"names": sorted(data["profiles"], key=str.casefold), "active": data["active"],
+            "modified": data["active"] is not None and data["active"] not in same, "unsaved": not same}
+
 def load_game_state(requested_id=None):
     """(Re)loads the game registry and the active game's bins. Caller holds `lock`."""
     global game_registry, active_game, box_criteria
@@ -1105,6 +1149,7 @@ def index():
         _sorting_active = sorting_active
         _sorting_state = sorting_state()
         _box_criteria = box_criteria
+        _bin_profiles = bin_profile_status(active_game, box_criteria)
         _game = active_game
         _games = list(game_registry.values())
     _live_config = read_config()
@@ -1128,6 +1173,8 @@ def index():
         sorting_active=_sorting_active,
         sorting_state=_sorting_state,
         box_criteria=_box_criteria,
+        bin_profiles=_bin_profiles,
+        bin_profile_name_max=BIN_PROFILE_NAME_MAX,
         csv_enabled=csv_enabled,
         card_identified_url=_url,
         recognition_provider=_live_config.get("recognition_provider", "aws"),
@@ -1228,8 +1275,62 @@ def update_bin_criteria():
         saved = write_bin_info(active_game, box_criteria)
         criteria_snapshot = box_criteria[bin_index]
         summary = games.summarize_criteria(active_game, criteria_snapshot)
+        profiles = bin_profile_status(active_game, box_criteria)
 
-    return jsonify({"success": saved, "bin_index": bin_index, "criteria": criteria_snapshot, "summary": summary})
+    return jsonify({"success": saved, "bin_index": bin_index, "criteria": criteria_snapshot, "summary": summary,
+                    "profiles": profiles})
+
+@app.route("/api/bin_profiles/<action>", methods=["POST"])
+def api_bin_profiles(action):
+    """Saves, loads or deletes one of the active game's bin profiles.
+    save {name, overwrite}: an existing name needs overwrite.
+    load {name, discard}: a live setup no profile holds needs discard.
+    Without them the answer is a 409 with "confirm" set, for the page to ask."""
+    global box_criteria
+    if action not in ("save", "load", "delete"):
+        return jsonify({"success": False, "error": "Unknown action."}), 404
+    payload = request.get_json(silent=True) or {}
+    name = " ".join(str(payload.get("name") or "").split())
+    if not name or len(name) > BIN_PROFILE_NAME_MAX:
+        return jsonify({"success": False, "error": f"Give the profile a name of up to {BIN_PROFILE_NAME_MAX} characters."}), 400
+
+    with lock:
+        if payload.get("game_id") != active_game["id"]:
+            return jsonify({"success": False, "error": "The game was switched on another page. Reload this page."}), 409
+        try:
+            data = read_bin_profiles(active_game)
+            # "type sort" and "Type Sort" are the same profile.
+            existing = next((n for n in data["profiles"] if n.casefold() == name.casefold()), None)
+            if action == "save":
+                if existing and not payload.get("overwrite"):
+                    return jsonify({"success": False, "confirm": True, "error": f'A profile named "{existing}" already exists.'}), 409
+                name = existing or name
+                bins = games.normalize_box_criteria(active_game, box_criteria)
+                data["profiles"][name] = {str(i): crit for i, crit in bins.items()}
+                data["active"] = name
+            elif existing is None:
+                return jsonify({"success": False, "error": f'There is no profile named "{name}". Reload this page.'}), 404
+            elif action == "delete":
+                del data["profiles"][existing]
+                if data["active"] == existing:
+                    data["active"] = None
+            else:
+                if sorting_active:
+                    return jsonify({"success": False, "error": "Stop sorting before loading a bin profile."}), 409
+                if bin_profile_status(active_game, box_criteria, data)["unsaved"] and not payload.get("discard"):
+                    return jsonify({"success": False, "confirm": True, "error": "The current bin setup has changes that aren't saved in a profile."}), 409
+                bins = games.normalize_box_criteria(active_game, data["profiles"][existing])
+                if not write_bin_info(active_game, bins):
+                    return jsonify({"success": False, "error": "Couldn't save the bin setup."}), 500
+                box_criteria = bins
+                data["active"] = existing
+            write_bin_profiles(active_game, data)
+        except (OSError, ValueError) as e:
+            print(f"Bin profile {action} failed: {e}")
+            return jsonify({"success": False, "error": f"Couldn't read or write the saved profiles: {e}"}), 500
+        status = bin_profile_status(active_game, box_criteria, data)
+        print(f"Bin profile {action}: {existing or name} ({active_game['id']}).")
+    return jsonify({"success": True, "profiles": status})
 
 @app.route("/set_game", methods=["POST"])
 def set_game():

@@ -65,13 +65,13 @@ Build instructions for the Bearly Board Gaming trading card sorter. There are tw
     <img src="tower/6-inner-section-levels-2-5.jpg" alt="Cover of the Inner Section: Levels 2–5 booklet" width="640" height="495" loading="lazy">
     <strong>6. Inner Section: Levels 2–5</strong>
     <span>The same section, built four times</span>
-    <small>PDF · 18 pages · 5.9 MB</small>
+    <small>PDF · 18 pages · 6.0 MB</small>
   </a>
   <a class="tw-card" href="tower/7-final-assembly.pdf">
     <img src="tower/7-final-assembly.jpg" alt="Cover of the Final Assembly booklet" width="640" height="495" loading="lazy">
     <strong>7. Final Assembly</strong>
     <span>Pegboards, wiring, Shroud and bins</span>
-    <small>PDF · 17 pages · 5.8 MB</small>
+    <small>PDF · 17 pages · 5.6 MB</small>
   </a>
   <a class="tw-card" href="tower/8-wiring-guide.pdf">
     <img src="tower/8-wiring-guide.jpg" alt="Cover of the Wiring Guide booklet" width="640" height="495" loading="lazy">
@@ -85,7 +85,8 @@ Build instructions for the Bearly Board Gaming trading card sorter. There are tw
   <li><strong>Servos:</strong> the Tower uses six MG90S servos, not the SG90 servos of the Ramp.</li>
   <li><strong>Power:</strong> one 9 V, 3 A DC supply on the servo HAT's screw terminal runs everything, including the Pi. Follow the Wiring Guide, booklet 8, to connect it.</li>
   <li><strong>Software:</strong> open Settings, then Sorter Design, choose Tower and set it to 5 levels.</li>
-  <li><strong>New booklets:</strong> this is their first version. If a step is unclear or wrong, please <a href="https://github.com/ItsN80/bbg-tcg-sorter/issues">open an issue</a>.</li>
+  <li><strong>New deposit ramps (December 2026):</strong> the Deposit Ramps are steeper, their ribs are longer, and the Knobs have a coarser thread and a cone that centers them. Print the new ramps, ribs and Knobs together, because older Knobs do not fit the new ramps. Booklets 5, 6 and 7 show the new parts.</li>
+  <li><strong>New booklets:</strong> if a step is unclear or wrong, please <a href="https://github.com/ItsN80/bbg-tcg-sorter/issues">open an issue</a>.</li>
 </ul>
 
 <hr>

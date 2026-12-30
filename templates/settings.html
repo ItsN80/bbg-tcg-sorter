@@ -594,6 +594,13 @@
         <details class="section" id="system">
             <summary>System</summary>
             <div class="accordion-body">
+                <div class="inline-row" style="margin-top: 15px;">
+                    <a href="{{ url_for('download_backup') }}"><button type="button">Download Backup</button></a>
+                    <button type="button" id="restoreBtn" style="background-color: #e67e22;">Restore Backup&hellip;</button>
+                    <input type="file" id="restoreFile" accept=".zip,application/zip" hidden>
+                    <span id="restoreStatus" role="status"></span>
+                </div>
+                <p class="hint-text">Saves your settings, flapper calibration, bin setups, bin profiles, game packs, card CSVs and counters in one zip. Keep it private: it includes your passwords and API keys. Unsaved changes on this page aren't included. Restoring replaces all of that with the backup's, clears anything the backup doesn't include, and restarts the sorter app.</p>
                 <p class="hint-text" style="margin-top: 15px;">Each of these asks before it runs. Save first: unsaved changes on this page are lost.</p>
                 <div class="inline-row">
                     <button type="button" onclick="updateProgram()">Update Program</button>
@@ -736,6 +743,53 @@
                 document.querySelector('form').submit();
             }
         }
+
+        // Restore Backup: pick a file, confirm, upload, then wait for the restart.
+        (function () {
+            const button = document.getElementById("restoreBtn");
+            const picker = document.getElementById("restoreFile");
+            const status = document.getElementById("restoreStatus");
+            function show(text, isError) {
+                status.textContent = text;
+                status.style.color = isError ? "var(--danger)" : "";
+            }
+            button.addEventListener("click", () => picker.click());
+            picker.addEventListener("change", async function () {
+                const file = picker.files[0];
+                picker.value = "";  // so the same file can be picked again
+                if (!file) return;
+                if (!confirm('Restore "' + file.name + '"?\n\n' +
+                    "This replaces ALL current settings, flapper calibration, bin setups, bin profiles, game packs, card CSVs and counters. " +
+                    "Anything that isn't in the backup will be cleared.\n\n" +
+                    "The sorter app then restarts, and the login password will be the one from the backup.")) return;
+                button.disabled = true;
+                show("Restoring…");
+                try {
+                    const data = new FormData();
+                    data.append("backup", file);
+                    const response = await fetch("/restore_backup", { method: "POST", body: data });
+                    const result = await response.json();
+                    if (!result.success) throw new Error(result.error);
+                } catch (e) {
+                    show("Restore failed: " + e.message, true);
+                    button.disabled = false;
+                    return;
+                }
+                show("Backup restored. Restarting the sorter app…");
+                const wait = ms => new Promise(r => setTimeout(r, ms));
+                await wait(4000);
+                for (let tries = 0; tries < 60; tries++) {
+                    try {
+                        if ((await fetch("/login", { cache: "no-store" })).ok) {
+                            window.location.href = "/settings";
+                            return;
+                        }
+                    } catch (e) { /* still restarting */ }
+                    await wait(1000);
+                }
+                show("Backup restored, but the app hasn't come back yet. Reload the page in a minute.", true);
+            });
+        })();
 
         function updateProgram() {
             if (!confirm("Download the latest version of the program and restart the sorter app?")) return;

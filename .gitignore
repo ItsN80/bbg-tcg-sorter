@@ -4,6 +4,8 @@ storage/config.json
 storage/bin-info.json
 storage/bin-info-*.json
 storage/bin-profiles-*.json
+storage/backup-before-restore.zip*
+storage/.restore-*/
 storage/card_info-*.csv
 storage/games/
 storage/card_scanned.png

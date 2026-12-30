@@ -1401,3 +1401,109 @@ def test_bin_profiles_are_per_game_and_refuse_bad_requests(web):
     path.write_text("{oops")
     assert _profile(client, "save", "New").status_code == 500 and path.read_text() == "{oops"
     assert client.get("/").status_code == 200
+
+
+def test_download_backup_holds_everything_git_does_not(web):
+    module, client, root = web
+    _profile(client, "save", "Type Sort")
+    (root / "storage" / "games" / "mine").mkdir(parents=True)
+    (root / "storage" / "games" / "mine" / "game.json").write_text("{}")
+    (root / "storage" / "card_info-fab.csv").write_text("name\n")
+    (root / "storage" / "combined_crop.jpg").write_text("scan")
+    (root / "counters" / "move_count.txt").write_text("7")
+    assert 'href="/download_backup"' in client.get("/settings").get_data(as_text=True)
+    r = client.get("/download_backup")
+    assert "card-sorter-backup-" in r.headers["Content-Disposition"] and r.headers["Cache-Control"] == "no-store"
+    z = zipfile.ZipFile(io.BytesIO(r.data))
+    names = set(z.namelist())
+    assert {"RESTORE.txt", "storage/config.json", "storage/bin-info-mtg.json", "storage/bin-profiles-mtg.json",
+            "storage/games/mine/game.json", "storage/card_info-fab.csv", "counters/move_count.txt"} <= names
+    assert "storage/combined_crop.jpg" not in names and "storage/config-default.json" not in names
+    assert z.read("storage/config.json") == (root / "storage" / "config.json").read_bytes()
+    with client.session_transaction() as sess:
+        sess.clear()
+    assert client.get("/download_backup").status_code == 302  # login only
+
+
+def _restore(client, data):
+    return client.post("/restore_backup", data={"backup": (io.BytesIO(data), "b.zip")}, content_type="multipart/form-data")
+
+
+def _zip(files):
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w") as z:
+        for name, text in files.items():
+            z.writestr(name, text)
+    return out.getvalue()
+
+
+def _tree(root):
+    return {str(p.relative_to(root)): p.read_bytes() for top in ("storage", "counters")
+            for p in (root / top).rglob("*") if p.is_file()}
+
+
+def test_restore_puts_everything_back_and_clears_the_rest(web):
+    module, client, root = web
+    _install_custom_pack(module, client)
+    _profile(client, "save", "Type Sort")
+    (root / "counters" / "move_count.txt").write_text("7")
+    before = _tree(root)
+    backup = client.get("/download_backup").data
+
+    _profile(client, "save", "Color Sort")
+    _set_design(root, "tower", 5)
+    (root / "storage" / "games" / "extra").mkdir()
+    (root / "storage" / "games" / "extra" / "game.json").write_text("{}")
+    (root / "counters" / "move_count.txt").write_text("99")
+    (root / "storage" / "bin-info-fab.json").write_text("{}")  # not in the backup
+    changed = _tree(root)
+    with mock.patch.object(module, "restart_app_soon") as restart:
+        r = _restore(client, backup).get_json()
+    assert r["success"] and r["removed"] == 2 and restart.called
+    assert not (root / "storage" / "games" / "extra").exists()
+    after = _tree(root)
+    undo = after.pop("storage/backup-before-restore.zip")
+    assert after == before
+
+    # The copy made just before the restore undoes it.
+    with mock.patch.object(module, "restart_app_soon"):
+        assert _restore(client, undo).get_json()["success"]
+    after = _tree(root)
+    after.pop("storage/backup-before-restore.zip")
+    assert after == changed
+
+
+def test_restore_refuses_bad_files_and_changes_nothing(web):
+    module, client, root = web
+    before = _tree(root)
+    config = (root / "storage" / "config.json").read_text()
+    bad = {
+        "not a zip": b"hello",
+        "no settings": _zip({"storage/bin-info-mtg.json": "{}"}),
+        "damaged settings": _zip({"storage/config.json": "{oops"}),
+        "settings not a dict": _zip({"storage/config.json": "[]"}),
+        "bad counter": _zip({"storage/config.json": config, "counters/move_count.txt": "x"}),
+        "truncated": client.get("/download_backup").data[:-200],
+    }
+    with mock.patch.object(module, "restart_app_soon") as restart:
+        for what, data in bad.items():
+            r = _restore(client, data)
+            assert r.status_code == 400 and "Nothing was changed" in r.get_json()["error"], what
+        assert client.post("/restore_backup").status_code == 400
+        module.sorting_active = True
+        assert _restore(client, _zip({"storage/config.json": config})).status_code == 409
+        module.sorting_active = False
+    assert not restart.called and _tree(root) == before
+
+
+def test_restore_never_writes_outside_the_backup_paths(web):
+    module, client, root = web
+    config = (root / "storage" / "config.json").read_text()
+    evil = ("../evil.txt", "/tmp/evil.txt", "storage/games/../../games.py", "storage/games/x/../../../evil", "games.py",
+            "storage/config-default.json", "storage/games/.x/game.json", "storage/games\\..\\x")
+    code = (root / "games.py").read_bytes()
+    with mock.patch.object(module, "restart_app_soon"):
+        assert _restore(client, _zip(dict({n: "evil" for n in evil}, **{"storage/config.json": config}))).get_json()["success"]
+    assert (root / "games.py").read_bytes() == code and not (root.parent / "evil.txt").exists() and not (root / "evil").exists()
+    assert "evil" not in (root / "storage" / "config-default.json").read_text()
+    assert not list((root / "storage").glob(".restore-*")) and not list((root / "storage" / "games").glob("**/*"))

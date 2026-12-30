@@ -7,6 +7,10 @@ import secrets
 import threading
 import time
 import atexit
+import zlib
+import tempfile
+import re
+import zipfile
 import json  # for parsing card info output
 import csv   # for writing CSV files
 import shutil  # for copying files
@@ -1772,6 +1776,142 @@ def games_delete(game_id):
             write_config(config)
     return render_settings(config, games_message=message)
 
+# Backup and restore: everything the user made that git doesn't hold. A file is
+# part of a backup only if its path (relative to the program folder) matches, so
+# a restore can't write anywhere else.
+BACKUP_PATH_RE = re.compile(
+    r"storage/(config\.json|bin-info(-[a-z0-9_-]+)?\.json|bin-profiles-[a-z0-9_-]+\.json"
+    r"|card_info(-[a-z0-9_-]+)?\.csv|games(/[^./\\\0][^/\\\0]*)+)"
+    r"|counters/(move_count|monthly_move_count|failed_reads)\.txt")
+# The setup as it was just before the last restore, in case it was the wrong file.
+PRE_RESTORE_FILE = os.path.join(BASE_DIR, "storage", "backup-before-restore.zip")
+RESTORE_MAX_BYTES = 500 * 1024 * 1024  # unpacked
+BACKUP_README = """Card sorter backup, made {when}.
+
+It holds your settings and flapper calibration, bin setups, bin profiles,
+uploaded game packs, card CSVs and counters.
+
+KEEP IT PRIVATE: storage/config.json includes passwords and API keys.
+
+To restore: Settings -> System -> Restore Backup, and choose this zip.
+Anything the backup doesn't include is cleared.
+"""
+
+class RestoreError(Exception):
+    """The uploaded file can't be restored; nothing has been changed."""
+
+def backup_files():
+    """Relative paths of every file on this machine that belongs in a backup."""
+    found = []
+    for top in ("storage", "counters"):
+        for folder, _, names in os.walk(os.path.join(BASE_DIR, top)):
+            for name in names:
+                path = os.path.join(folder, name)
+                rel = os.path.relpath(path, BASE_DIR)
+                if BACKUP_PATH_RE.fullmatch(rel) and not os.path.islink(path):
+                    found.append(rel)
+    return sorted(found)
+
+def write_backup(target):
+    """Writes the backup zip to target, a path or file object."""
+    with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("RESTORE.txt", BACKUP_README.format(when=time.strftime("%Y-%m-%d %H:%M")))
+        for rel in backup_files():
+            z.write(os.path.join(BASE_DIR, rel), rel)
+
+def unpack_backup(upload, staging):
+    """Unpacks an uploaded backup into staging and checks it, returning the
+    relative paths it holds. Raises RestoreError if it isn't usable."""
+    try:
+        with zipfile.ZipFile(upload) as z:
+            infos = {i.filename: i for i in z.infolist() if BACKUP_PATH_RE.fullmatch(i.filename)}
+            if "storage/config.json" not in infos:
+                raise RestoreError("This isn't a card sorter backup: it has no settings file in it.")
+            if sum(i.file_size for i in infos.values()) > RESTORE_MAX_BYTES:
+                raise RestoreError("The backup is too large.")
+            for rel, info in infos.items():
+                path = os.path.join(staging, rel)
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with z.open(info) as src, open(path, "wb") as dst:
+                    shutil.copyfileobj(src, dst)
+    except (zipfile.BadZipFile, zlib.error, EOFError, RuntimeError, NotImplementedError) as e:
+        raise RestoreError(f"The file isn't a readable zip, or it's damaged ({e}).")
+
+    # A bad settings or counter file would stop the app from starting.
+    for rel in infos:
+        try:
+            with open(os.path.join(staging, rel), "r", encoding="utf-8") as f:
+                if rel.endswith(".json"):
+                    data = json.load(f)
+                    if not rel.startswith("storage/games/") and not isinstance(data, dict):
+                        raise ValueError("unexpected contents")
+                elif rel.startswith("counters/"):
+                    int(f.read())
+        except ValueError as e:
+            raise RestoreError(f"{rel} in the backup is damaged ({e}).")
+    return sorted(infos)
+
+def restart_app_soon():
+    """Restarts the service in a second, once the response has gone out."""
+    def restart():
+        time.sleep(1)
+        os.system("sudo systemctl restart card-sorter.service")
+    threading.Thread(target=restart, daemon=True).start()
+
+@app.route("/download_backup", methods=["GET"])
+def download_backup():
+    buffer = io.BytesIO()
+    with lock:  # no bin or profile is saved halfway through
+        write_backup(buffer)
+    buffer.seek(0)
+    response = send_file(buffer, mimetype="application/zip", as_attachment=True,
+                         download_name=f"card-sorter-backup-{time.strftime('%Y-%m-%d')}.zip")
+    response.headers["Cache-Control"] = "no-store"  # it holds passwords
+    return response
+
+@app.route("/restore_backup", methods=["POST"])
+def restore_backup():
+    """Replaces the whole setup with an uploaded backup: files it holds are
+    put back, files it doesn't are removed. Then the app restarts to load it."""
+    upload = request.files.get("backup")
+    if upload is None:
+        return jsonify({"success": False, "error": "Choose a backup file."}), 400
+    if sort_test_running():
+        return jsonify({"success": False, "error": "A sort test is running; stop it first."}), 409
+    # Staged on the same disk, so each file is then swapped in whole.
+    staging = tempfile.mkdtemp(prefix=".restore-", dir=os.path.join(BASE_DIR, "storage"))
+    try:
+        with lock:
+            if sorting_state() != "idle":
+                return jsonify({"success": False, "error": "Stop sorting before restoring a backup."}), 409
+            restored = unpack_backup(upload.stream, staging)
+            write_backup(PRE_RESTORE_FILE + ".tmp")
+            os.chmod(PRE_RESTORE_FILE + ".tmp", 0o600)
+            os.replace(PRE_RESTORE_FILE + ".tmp", PRE_RESTORE_FILE)
+            removed = [rel for rel in backup_files() if rel not in restored]
+            for rel in removed:
+                os.remove(os.path.join(BASE_DIR, rel))
+            packs = os.path.join(BASE_DIR, "storage", "games")
+            for folder, _, _ in os.walk(packs, topdown=False):
+                if folder != packs and not os.listdir(folder):
+                    os.rmdir(folder)  # left empty by a removed game pack
+            for rel in restored:
+                path = os.path.join(BASE_DIR, rel)
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                os.replace(os.path.join(staging, rel), path)
+            os.sync()
+    except RestoreError as e:
+        return jsonify({"success": False, "error": f"{e} Nothing was changed."}), 400
+    except OSError as e:
+        print(f"Restore failed: {e}")
+        return jsonify({"success": False, "error": f"The restore failed partway: {e}. If the setup looks wrong, the previous one "
+                                                   "is in storage/backup-before-restore.zip on the Pi."}), 500
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+    print(f"Backup restored: {len(restored)} files put back, {len(removed)} removed. Restarting.")
+    restart_app_soon()
+    return jsonify({"success": True, "restored": len(restored), "removed": len(removed)})
+
 @app.route("/update_program", methods=["POST"])
 def update_program():
     with lock:
@@ -1783,11 +1923,7 @@ def update_program():
         if "Already up to date" in message:
             return jsonify({"success": True, "message": message})
 
-        def _restart_service():
-            time.sleep(1)
-            os.system("sudo systemctl restart card-sorter.service")
-
-        threading.Thread(target=_restart_service, daemon=True).start()
+        restart_app_soon()
         message += "\n\nRestarting the app to apply the update..."
         return jsonify({"success": True, "message": message})
     except subprocess.CalledProcessError as e:

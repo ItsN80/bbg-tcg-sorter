@@ -1507,3 +1507,23 @@ def test_restore_never_writes_outside_the_backup_paths(web):
     assert (root / "games.py").read_bytes() == code and not (root.parent / "evil.txt").exists() and not (root / "evil").exists()
     assert "evil" not in (root / "storage" / "config-default.json").read_text()
     assert not list((root / "storage").glob(".restore-*")) and not list((root / "storage" / "games").glob("**/*"))
+
+
+def test_sort_test_can_run_again_straight_after_finishing(web):
+    """Real threads, and the whole sequence the page sends between runs."""
+    import time
+    module, client, root = web
+    _set_design(root, "tower", 2)
+    _set_overlap(root)
+    ok = subprocess.CompletedProcess([], 0, stdout="", stderr="")
+    real_sleep = time.sleep
+    with mock.patch.object(module.subprocess, "run", return_value=ok), \
+         mock.patch.object(module.time, "sleep", side_effect=lambda s: real_sleep(0.001)):
+        for _ in range(3):
+            r = client.post("/api/servo_test/tower/sort_test", json={"per_bin": 2})
+            assert r.status_code == 200, r.get_json()
+            deadline = time.time() + 10
+            while (status := client.get("/api/servo_test/sort_test").get_json())["running"]:
+                assert time.time() < deadline
+                real_sleep(0.005)
+            assert status["outcome"] == "complete" and status["cards"] == 10

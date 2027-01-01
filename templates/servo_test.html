@@ -541,11 +541,18 @@
             }
 
             async function post(url, body) {
-                const r = await fetch(url, {
-                    method: "POST",
-                    headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify(body || {}),
-                });
+                let r;
+                try {
+                    r = await fetch(url, {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify(body || {}),
+                    });
+                } catch (e) {  // the browser only says "Failed to fetch"
+                    const err = new Error("Can't reach the sorter. Its network connection may have dropped.");
+                    err.offline = true;
+                    throw err;
+                }
                 let data;
                 try {
                     data = await r.json();
@@ -772,6 +779,13 @@
                     } catch (e) {
                         log("Sort test failed to start: " + e.message, true);
                         text.textContent = "Couldn't start: " + e.message;
+                        if (e.offline) {
+                            // The request may have arrived even though the answer didn't:
+                            // wait for the connection and show what's really happening.
+                            text.textContent += " Waiting for it to come back…";
+                            startBtn.disabled = true;
+                            poll();
+                        }
                     }
                 });
                 stopBtn.addEventListener("click", async function () {
